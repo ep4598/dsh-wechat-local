@@ -185,7 +185,16 @@ Agent 先调 `list_sessions`，参数与返回（返回是 JSON 文本块；下�
 - **实时监听（watch，默认开启）**：按名单策略处理新消息 → 只提醒 / 起草确认 / 直接代回
 - **图片后台解密**：`wechat_read_image` 直接返回图片（不需要打开微信窗口）
 
-## 本版（0.9.5）改了什么
+## 本版（0.9.6）改了什么
+
+- **修复明文镜像泄漏（GC）**：`%TEMP%\lumii-wechat-mcp\mirror-<pid>` 以前每次 sidecar 重启都留一份（约 1GB，曾一天积到 6GB）。
+  - 正常退出（`shutdown` / stdin 关闭）时用 `atexit` 删掉自己的 `mirror-<pid>`；
+  - 启动时清扫主人已死的旧 `mirror-*`：每个进程在镜像目录里放 `owner.lock` 并长驻独占锁，锁能抢到就说明原进程已死；旧版没有锁的目录按名字里的 PID 探活兜底；
+  - 宿主超时强杀（Windows `TerminateProcess`）不走 `atexit`，但操作系统会释放文件锁，下次启动即回收。
+- **顺带清理其它临时缓存**：`WORK/image`、`WORK/voice` 超过 30 天或目录合计超过 256MB 时从最旧的删；强杀残留的 `lumii-pdf-*` 在启动时清理。
+- README 新增新手用法、常见场景、真实调用示例与 Live 面板说明；测试新增 `test/mirror-gc.test.js`。
+
+## 0.9.5 改了什么
 
 - **微信 4.2.1.x 图片解密修复**：容器页脚裁剪、XOR 兜底链、密钥离线派生（本机 4.2.1.57 实测）
 - **图片密钥离线派生 + 自愈**：`aes_key = MD5(str(cfgDword) + wxid)[:16]`，`cfgDword` 从 kvcomm 的 `key_<code>_*.statistic` 文件名读，`xor = cfgDword & 0xFF`；缓存失效时插件自动重算，不用点图、不用扫内存

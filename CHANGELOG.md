@@ -1,5 +1,25 @@
 # 变更记录 / Changelog
 
+## 0.9.6 — 2026-12-26
+
+### 修复
+
+- **修复 `%TEMP%\lumii-wechat-mcp\mirror-<pid>` 明文镜像泄漏**（每次 sidecar 重启约留 1GB，曾一天累计 6GB）：
+  - 每个进程在镜像目录里放 `owner.lock` 并长驻独占锁；正常退出（`atexit`）删掉自己的目录；
+  - 启动时清扫 `WORK` 下主人已死的 `mirror-*`：能抢到 `owner.lock` 说明原进程已死；被宿主超时强杀（Windows `TerminateProcess`，不走 `atexit`）时锁由操作系统释放，下次启动回收；
+  - 0.9.6 之前没有锁的旧目录按名字里的 PID 探活兜底（Windows 用 `OpenProcess` 查询，不用会杀进程的 `os.kill(pid, 0)`）；
+  - 刚创建 10 秒内的目录不扫，避免和正在启动的进程抢。
+- **其它临时缓存清理**：`WORK/image`、`WORK/voice` 超过 30 天或目录合计超过 256MB 时从最旧删起；强杀残留的 `lumii-pdf-*`（>24h）在启动时清理。
+
+### 文档
+
+- `README.md` / `README.en.md`：新增「新手用法」——常见场景表、`list_sessions` / `read_history` / `search_messages` / `wechat_read_image` / `export_chat` 的调用与返回样例、微信 Live 面板入口、注意事项。
+- 版本号升到 0.9.6；`package-lock.json` 的版本字段同步。
+
+### 测试
+
+- 新增 `test/mirror-gc.test.js`：隔离 TEMP 下验证启动清扫、正常退出清理、活锁保护、强杀后回收、旧版 PID 兜底与缓存清理；已加入 `npm test`。
+
 ## 0.9.5 — 2026-12-26
 
 基于上游 `dsh-vyra-wechat-local` 0.9.4（[lanxiake/dsh-vyra-plugins](https://github.com/lanxiake/dsh-vyra-plugins)，MIT）的修复版。

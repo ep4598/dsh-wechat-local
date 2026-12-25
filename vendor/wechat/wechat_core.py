@@ -3,6 +3,7 @@
 只用只读方式：进程内存只读扫描取密钥 + SQLCipher4 直读，不改动任何微信文件。
 数据目录自动发现：`~/xwechat_files/<wxid>_<4hex>/db_storage`（可被环境变量 LUMII_WECHAT_DB 覆盖）。
 """
+import atexit
 import glob
 import hashlib
 import json
@@ -13,6 +14,7 @@ import sqlite3
 import sys
 import tempfile
 import time
+import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -30,8 +32,286 @@ WORK = os.path.join(tempfile.gettempdir(), "lumii-wechat-mcp")
 # 明文镜像**按进程隔离**：App 里的 MCP 子进程和命令行（devcli/测试）会同时读同一台机器，
 # 共用一份镜像文件就会出现「一个进程正在重写、另一个正在读」的窗口。UI 锁/截图仍在 WORK
 #（那个锁本来就该跨进程共享），只有镜像与解密副本挪进各自的子目录。
-MIRROR_DIR = os.path.join(WORK, f"mirror-{os.getpid()}")
-os.makedirs(MIRROR_DIR, exist_ok=True)
+#
+# 生命周期（0.9.6）：一份镜像可接近 1GB。以前进程退出后 mirror-<pid> 永远留在 %TEMP%，
+# 每重启一次 sidecar 就多一份（C 盘曾因此一次积了 6GB）。现在的回收约定：
+#   - 每个进程的 mirror-<pid> 里有一把 owner.lock，进程活着就一直锁着它；进程怎么死
+#     （包括被 TerminateProcess 强杀）操作系统都会自动释放锁；
+#   - 正常退出时 atexit 删掉自己的 mirror-<pid>；
+#   - 启动时扫 WORK：能抢到 owner.lock ⇒ 主人已死 ⇒ 删掉；抢不到 ⇒ 还有活进程在用 ⇒ 跳过；
+#     0.9.6 之前的旧目录没有 owner.lock，退回看目录名里的 PID 是否还活着。
+# 只靠 atexit 不够：宿主在 shutdown 超时后会直接杀进程，那种死法不走 atexit。
+MIRROR_OWNER = "owner.lock"
+_MIRROR_RE = re.compile(r"^mirror-(\d+)(?:-.*)?$")
+_mirror_lock = None
+
+
+def _lock_nb(fh):
+    """非阻塞地独占锁住 fh 的第 1 个字节：拿到锁返回 True，被别的进程占着返回 False。"""
+    try:
+        fh.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _unlock(fh):
+    try:
+        fh.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
+
+
+def _rmtree_quiet(path):
+    """尽力删目录：Windows 上只读文件要先改权限，占用的文件留给下次启动再扫。"""
+    def retry(func, p, _exc):
+        try:
+            os.chmod(p, 0o700)
+        except OSError:
+            pass
+        try:
+            func(p)
+        except OSError:
+            pass
+
+    try:
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=retry)
+        else:
+            shutil.rmtree(path, onerror=retry)
+    except Exception:
+        pass
+
+
+def _claim_mirror_dir():
+    """新建本进程的 mirror-<pid>（带已持有的 owner.lock），返回它的路径。
+
+    直接建目录再立刻加锁。Windows 不允许 rename 一个"里面有已打开文件"的目录，
+    所以没有用 staging+rename 的写法；目录刚建好、锁还没拿到的极短窗口由清扫方的
+    "太年轻不碰"规则兜住（_sweep_stale_mirrors）。
+    """
+    global _mirror_lock
+    os.makedirs(WORK, exist_ok=True)
+    pid = os.getpid()
+    for n in range(100):
+        name = f"mirror-{pid}" if n == 0 else f"mirror-{pid}-{n}"
+        d = os.path.join(WORK, name)
+        try:
+            os.mkdir(d)
+        except FileExistsError:
+            continue
+        except OSError:
+            break
+        fh = None
+        try:
+            fh = open(os.path.join(d, MIRROR_OWNER), "a+b")
+            fh.write(b"\0")
+            fh.flush()
+            if not _lock_nb(fh):
+                fh.close()
+                fh = None
+                _rmtree_quiet(d)
+                continue
+            _mirror_lock = fh
+            return d
+        except OSError:
+            if fh is not None:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+            _rmtree_quiet(d)
+            continue
+    # 极少见的退路（WORK 不可写 / 同名残留太多）：无锁唯一目录，至少不会撞名。
+    d = os.path.join(WORK, f"mirror-{pid}-{uuid.uuid4().hex[:8]}")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _pid_alive(pid):
+    """该 PID 的进程现在是否存在。
+
+    Windows 上**不能**用 os.kill(pid, 0) 探活：那会调 TerminateProcess 把对方杀掉。
+    用 OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) 只读查询退出码。
+    """
+    if not pid or pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            k32.GetExitCodeProcess.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            h = k32.OpenProcess(0x1000, False, int(pid))    # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return ctypes.get_last_error() == 5         # 拒绝访问 ⇒ 进程存在（只是不归我查）
+            try:
+                code = wintypes.DWORD()
+                if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return True
+                return code.value == 259                   # STILL_ACTIVE
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            return True                                    # 判不清就保守地不删
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _sweep_stale_mirrors(keep):
+    """删掉主人已经不在的 mirror-*（返回删掉的个数）。只碰 WORK 下名字匹配的目录。"""
+    removed = 0
+    try:
+        names = os.listdir(WORK)
+    except OSError:
+        return 0
+    keep_abs = os.path.normcase(os.path.abspath(keep))
+    now = time.time()
+    for name in names:
+        m = _MIRROR_RE.match(name)
+        if not m:
+            continue
+        d = os.path.join(WORK, name)
+        if os.path.normcase(os.path.abspath(d)) == keep_abs or not os.path.isdir(d):
+            continue
+        try:
+            # 刚建出来还没拿到锁的新目录（别的进程正在启动）先不碰；宁可下次再清。
+            if now - os.path.getmtime(d) < 10:
+                continue
+        except OSError:
+            continue
+        lock_path = os.path.join(d, MIRROR_OWNER)
+        fh = None
+        try:
+            if os.path.isfile(lock_path):
+                fh = open(lock_path, "a+b")
+                if not _lock_nb(fh):
+                    continue                   # 锁被占着 ⇒ 主进程还活着
+                _unlock(fh)
+                fh.close()
+                fh = None                      # Windows 必须先关掉文件才删得动
+            else:
+                # 0.9.6 之前的旧目录：没有锁，只能按 PID 判活。
+                pid = int(m.group(1))
+                if pid != os.getpid() and _pid_alive(pid):
+                    continue
+            _rmtree_quiet(d)
+            if not os.path.exists(d):
+                removed += 1
+        except OSError:
+            pass
+        finally:
+            if fh is not None:
+                _unlock(fh)
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+    return removed
+
+
+_CACHE_DIRS = ("image", "voice")
+_CACHE_MAX_AGE_S = 30 * 24 * 3600
+_CACHE_MAX_BYTES = 256 * 1024 * 1024
+
+
+def _prune_work_caches():
+    """给解密图片 / 语音缓存加上限：超过 30 天的删；目录合计超过 256MB 时从最旧的删起。
+
+    这两处是 WORK 里会随使用不断增长的缓存（文件名按 md5 / 会话+时间），以前从不清。
+    多个 sidecar 共用它们，正在被另一个进程读的文件 Windows 会拒绝删除——跳过即可。
+    """
+    for sub in _CACHE_DIRS:
+        d = os.path.join(WORK, sub)
+        try:
+            entries = []
+            for name in os.listdir(d):
+                p = os.path.join(d, name)
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                if os.path.isfile(p):
+                    entries.append((st.st_mtime, st.st_size, p))
+            entries.sort(key=lambda e: e[0])
+            total = sum(e[1] for e in entries)
+            cutoff = time.time() - _CACHE_MAX_AGE_S
+            for mtime, size, p in entries:
+                if mtime >= cutoff and total <= _CACHE_MAX_BYTES:
+                    continue
+                try:
+                    os.remove(p)
+                    total -= size
+                except OSError:
+                    pass
+        except OSError:
+            continue
+
+
+def _sweep_pdf_profiles():
+    """清掉被强杀时留下的浏览器打印 profile（正常路径在 exportcore 的 finally 里已删）。"""
+    root = tempfile.gettempdir()
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return
+    now = time.time()
+    for name in names:
+        if not name.startswith("lumii-pdf-"):
+            continue
+        p = os.path.join(root, name)
+        try:
+            if os.path.isdir(p) and now - os.path.getmtime(p) > 86400:
+                _rmtree_quiet(p)
+        except OSError:
+            pass
+
+
+def _release_mirror_dir():
+    """atexit：释放自己的锁并删掉自己的明文镜像目录（明文不留在 %TEMP%）。"""
+    global _mirror_lock
+    fh, _mirror_lock = _mirror_lock, None
+    if fh is not None:
+        _unlock(fh)
+        try:
+            fh.close()
+        except OSError:
+            pass
+    _rmtree_quiet(MIRROR_DIR)
+
+
+MIRROR_DIR = _claim_mirror_dir()
+atexit.register(_release_mirror_dir)
+try:
+    _sweep_stale_mirrors(MIRROR_DIR)
+    _prune_work_caches()
+    _sweep_pdf_profiles()
+except Exception:          # 清扫失败绝不能挡住插件启动
+    pass
 
 
 def _acct_tag(root):

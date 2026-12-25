@@ -185,6 +185,15 @@ Take `local_id` from `read_history`; pass `ts` to avoid the same id in another y
 - **Watch** (default on): per-contact policy → notify / draft / auto-reply
 - **Background image decryption**: `wechat_read_image` returns the image without opening the WeChat window
 
+## What changed in 0.9.6
+
+- **Fixed the plaintext mirror leak (GC)**: `%TEMP%\lumii-wechat-mcp\mirror-<pid>` used to stay behind after every sidecar restart (~1GB each, once 6GB in a day).
+  - On a normal exit (`shutdown` / stdin closed) `atexit` deletes this process's own `mirror-<pid>`;
+  - On startup, old `mirror-*` directories whose owner is dead are swept: each process keeps an exclusive `owner.lock` inside its mirror dir, so being able to take that lock means the previous owner is gone; pre-0.9.6 dirs without a lock fall back to a PID liveness check;
+  - A host timeout kill (Windows `TerminateProcess`) skips `atexit`, but the OS releases the file lock, so the next start cleans it up.
+- **Other temp caches are bounded too**: `WORK/image` and `WORK/voice` files older than 30 days, or oldest-first once the directory exceeds 256MB, are pruned; leftover `lumii-pdf-*` print profiles from a hard kill are swept at startup.
+- README now has a beginner guide, scenario table, real call examples and Live-panel notes; new `test/mirror-gc.test.js`.
+
 ## What changed in 0.9.5
 
 - WeChat 4.2.1.x image decryption fixed (container footer strip, XOR fallback, offline key derivation — tested on 4.2.1.57)

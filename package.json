@@ -1,13 +1,13 @@
 {
   "name": "dsh-wechat-local",
-  "version": "0.9.5",
+  "version": "0.9.6",
   "type": "module",
   "description": "PC微信：读取用户本人 PC 微信的会话与聊天记录（含 4.2.1.x 图片解密），按名单策略合并消息并交给 Agent，必要时以本人身份发送。仅 Windows。",
   "main": "index.js",
   "scripts": {
     "build:client": "node scripts/build-client.mjs",
     "check:client": "node scripts/build-client.mjs --check",
-    "test": "node --test test/sidecar.test.js test/tools.test.js test/live/*.test.js && node scripts/build-client.mjs --check"
+    "test": "node --test test/sidecar.test.js test/tools.test.js test/mirror-gc.test.js test/live/*.test.js && node scripts/build-client.mjs --check"
   },
   "exports": {
     ".": "./index.js",
