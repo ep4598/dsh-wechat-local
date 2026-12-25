@@ -61,12 +61,12 @@
     }
   },
   "license": "MIT",
-  "homepage": "https://github.com/yingchaoqi/dsh-wechat-local#readme",
+  "homepage": "https://github.com/ep4598/dsh-wechat-local#readme",
   "bugs": {
-    "url": "https://github.com/yingchaoqi/dsh-wechat-local/issues"
+    "url": "https://github.com/ep4598/dsh-wechat-local/issues"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/yingchaoqi/dsh-wechat-local.git"
+    "url": "git+https://github.com/ep4598/dsh-wechat-local.git"
   }
 }

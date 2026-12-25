@@ -30,4 +30,4 @@
 ### 上游
 
 - 上游：<https://github.com/lanxiake/dsh-vyra-plugins>（`plugins/vyra-wechat-local`，0.9.4，MIT）
-- 本仓库：<https://github.com/yingchaoqi/dsh-wechat-local>
+- 本仓库：<https://github.com/ep4598/dsh-wechat-local>
