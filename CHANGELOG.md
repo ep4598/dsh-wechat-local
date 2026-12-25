@@ -10,6 +10,7 @@
   - 0.9.6 之前没有锁的旧目录按名字里的 PID 探活兜底（Windows 用 `OpenProcess` 查询，不用会杀进程的 `os.kill(pid, 0)`）；
   - 刚创建 10 秒内的目录不扫，避免和正在启动的进程抢。
 - **其它临时缓存清理**：`WORK/image`、`WORK/voice` 超过 30 天或目录合计超过 256MB 时从最旧删起；强杀残留的 `lumii-pdf-*`（>24h）在启动时清理。
+- **修正「微信没开」误判**：`wxinstances` 认账号目录的正则只认 `wxid_*` 开头。本机账号 `EP_945` 的目录是 `EP_945_6e25`，`Weixin.exe` 明明在跑（5 个进程）却 `instances()` 为空 → `accounts_detailed()` 全 `running:false` → Live 顶栏显示「微信没开」。现在按 `<wxid>_<4位hex>` 通用解析（与 `wechat_core._accounts_under` 同一口径），实测返回 `EP_945`（pid 8552）。
 
 ### 文档
 
@@ -19,6 +20,7 @@
 ### 测试
 
 - 新增 `test/mirror-gc.test.js`：隔离 TEMP 下验证启动清扫、正常退出清理、活锁保护、强杀后回收、旧版 PID 兜底与缓存清理；已加入 `npm test`。
+- 新增 `test/live/wxinstances.test.js`：非 `wxid_` 前缀的账号目录（`EP_945_6e25`）也能解析出 wxid，`all_users` 等路径不会误命中。
 
 ## 0.9.5 — 2026-12-26
 

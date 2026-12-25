@@ -209,7 +209,18 @@ def _window_for_pid(pid, include_hidden=False):
 # 实例表
 # ---------------------------------------------------------------------------
 
-_WXID_RE = re.compile(r"xwechat_files[\\/](wxid_[0-9A-Za-z]+)_[0-9a-fA-F]{4}[\\/]", re.I)
+# 账号目录名是 `<wxid>_<4位hex>`（与 `wechat_core._accounts_under` 同一约定，取最后一个
+# 下划线前的部分）。**wxid 不一定以 `wxid_` 开头**：本机账号 `EP_945` 的目录就叫
+# `EP_945_6e25`，旧正则只认 `wxid_*`，导致 Weixin.exe 明明在跑却一直报「微信没开」。
+_WXID_RE = re.compile(r"xwechat_files[\\/]([^\\/]+)_[0-9a-fA-F]{4}(?:[\\/]|$)", re.I)
+
+
+def _wxid_from_path(path):
+    """从进程持有的文件句柄路径里认出账号 wxid（认不出返回空串）。"""
+    m = _WXID_RE.search(path or "")
+    return m.group(1) if m else ""
+
+
 # 可见 / 含隐藏各一份缓存：两者枚举的是不同窗口集合，共用一份会互相覆盖。
 _cache = {"visible": {"at": 0.0, "rows": []}, "hidden": {"at": 0.0, "rows": []}}
 # 一次全量句柄枚举约 370ms（本机），2 秒的缓存等于几乎每次都重扫；10 秒足够跟上开/关微信。
@@ -245,9 +256,8 @@ def instances(refresh=False, include_hidden=False):
     for pid in pids:
         wxid = ""
         for path in paths_by_pid.get(pid, []):
-            m = _WXID_RE.search(path)
-            if m:
-                wxid = m.group(1)
+            wxid = _wxid_from_path(path)
+            if wxid:
                 break
         # 只有带账号目录句柄的进程才是"登录实例"；辅助进程没有 wxid，跳过
         if not wxid:

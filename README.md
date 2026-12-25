@@ -192,6 +192,7 @@ Agent 先调 `list_sessions`，参数与返回（返回是 JSON 文本块；下�
   - 启动时清扫主人已死的旧 `mirror-*`：每个进程在镜像目录里放 `owner.lock` 并长驻独占锁，锁能抢到就说明原进程已死；旧版没有锁的目录按名字里的 PID 探活兜底；
   - 宿主超时强杀（Windows `TerminateProcess`）不走 `atexit`，但操作系统会释放文件锁，下次启动即回收。
 - **顺带清理其它临时缓存**：`WORK/image`、`WORK/voice` 超过 30 天或目录合计超过 256MB 时从最旧的删；强杀残留的 `lumii-pdf-*` 在启动时清理。
+- **修复「微信没开」误判**：微信 4.x 的账号目录是 `<wxid>_<4位hex>`，wxid 不一定以 `wxid_` 开头（本机账号 `EP_945` 的目录是 `EP_945_6e25`）。旧检测只认 `wxid_*`，`instances()` 为空 → `running: false` → Live 顶栏显示「微信没开」，其实 `Weixin.exe` 正在运行；现在按通用目录规则解析。
 - README 新增新手用法、常见场景、真实调用示例与 Live 面板说明；测试新增 `test/mirror-gc.test.js`。
 
 ## 0.9.5 改了什么

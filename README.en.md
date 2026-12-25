@@ -192,6 +192,7 @@ Take `local_id` from `read_history`; pass `ts` to avoid the same id in another y
   - On startup, old `mirror-*` directories whose owner is dead are swept: each process keeps an exclusive `owner.lock` inside its mirror dir, so being able to take that lock means the previous owner is gone; pre-0.9.6 dirs without a lock fall back to a PID liveness check;
   - A host timeout kill (Windows `TerminateProcess`) skips `atexit`, but the OS releases the file lock, so the next start cleans it up.
 - **Other temp caches are bounded too**: `WORK/image` and `WORK/voice` files older than 30 days, or oldest-first once the directory exceeds 256MB, are pruned; leftover `lumii-pdf-*` print profiles from a hard kill are swept at startup.
+- **Fixed a false "WeChat is not running"**: WeChat 4.x account folders are `<wxid>_<4 hex>`, and the wxid need not start with `wxid_` (this machine's account `EP_945` uses `EP_945_6e25`). The old detector only matched `wxid_*`, so `instances()` was empty → `running: false` → the Live header said 微信没开 even though `Weixin.exe` was running; the folder is now parsed with the same general rule as `wechat_core._accounts_under`.
 - README now has a beginner guide, scenario table, real call examples and Live-panel notes; new `test/mirror-gc.test.js`.
 
 ## What changed in 0.9.5
