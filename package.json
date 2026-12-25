@@ -29,6 +29,7 @@
     "README.md",
     "README.en.md",
     "CHANGELOG.md",
+    "docs",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
     "locale/*.json"

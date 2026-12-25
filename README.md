@@ -1,256 +1,80 @@
-# dsh-wechat-local（PC微信）
+# dsh-wechat-local
 
-**简体中文** · [English](README.en.md)
+把 **PC 微信** 接进 DeepSeek Harness（DSH）：让 Agent 读你自己的本机微信（会话、聊天记录、图片、未读、检索、导出），也能以你本人身份发消息；附带一个完整的「微信 Live」面板。
 
-让 Agent 读写**用户本人**的本机微信：会话、聊天记录、图片、未读、检索、导出，以及以本人身份发送。和 `dsh-im` 的 `weixin` 渠道（Bot）是两件事——那个是别人加你的机器人，这个是你自己的微信账号。
+> 基于 [lanxiake/dsh-vyra-plugins](https://github.com/lanxiake/dsh-vyra-plugins) 的 `dsh-vyra-wechat-local` 0.9.4（MIT）修改，重点修 **微信 4.2.1.x 图片解密**。原版权与许可保留在 `LICENSE` / `THIRD_PARTY_NOTICES.md`。
+> 上游原版的完整说明（Live 面板、导出、备份、画像等细节）见 [docs/README-upstream.md](docs/README-upstream.md)。
+
+## 安装
 
 ```sh
 dsh plugin --profile web add dsh-wechat-local
 ```
 
+前提：
 
-仅 Windows。需要本机微信 4.x 已登录。
+- **Windows**；本机微信 4.x **已登录并在运行**（只读本机数据库，不注入、不改微信）
+- Python 依赖 `pycryptodome`、`zstandard`
+  - 默认用 `uv` 拉起（`uv run --with pycryptodome --with zstandard`）
+  - 没有 uv：在 `cordis.patch.yml` 的 `config.pythonPath` 填一个装了这两个包的 `python.exe`
+- DSH `0.3.0-rc.x`（也兼容 `0.2.2-rc.x`）
 
-## 本版本（0.9.5）的改动
-
-> 本仓库基于 [lanxiake/dsh-vyra-plugins](https://github.com/lanxiake/dsh-vyra-plugins) 的 `dsh-vyra-wechat-local`（MIT）修改而来，按 MIT 协议保留原版权与许可文本（见 `LICENSE`、`THIRD_PARTY_NOTICES.md`）。感谢原作者。
-
-- **微信 4.2.1.x 图片解密修复**：`wechat_read_image` 现在在 4.2.1.x 上也能后台读图（容器页脚裁剪、XOR 兜底链、密钥离线派生；本机 4.2.1.57 实测）。
-- **图片密钥离线派生 + 自愈**：`aes_key = MD5(str(cfgDword) + wxid)[:16]`（`cfgDword` 从 kvcomm 缓存文件名读，`xor = cfgDword & 0xFF`）；缓存失效时插件自动重算，不用点开图片、也不用扫内存。
-- `read_image` 与 DSH 内置 `read_image` 重名 → 注册名改为 `wechat_read_image`。
-- `engines.dsh` 放宽，同时支持 DSH 0.3.x。
-- 新增 `scripts/wechat-imgkey.py`（密钥内存扫描兜底重抓）、`scripts/wechat-extract-text.ps1`（图片文字 OCR 兜底，走微信自带「AI 处理 → 提取文字」）。
-- 变更记录见 [CHANGELOG.md](CHANGELOG.md)。
-
-### 已知限制
-
-- 微信 4.2.1.x 的图片有时只有缩略图（`variant: thumb`），小字看不清时可用 `scripts/wechat-extract-text.ps1` 走微信自带 OCR。
-- 仅 Windows；微信需登录并运行。
-
-## 功能截图
-
-![PC微信功能截图 1](./assets/screenshots/01-wechat-live.jpg)
-
-## 运行前提
-
-- **微信正在运行**：数据库密钥要从进程内存只读扫描（不注入、不重启微信）。
-- **uv**（默认）：插件用 `uv run --with pycryptodome --with zstandard` 启动侧车，首次运行会取解释器与依赖并缓存。也可以改装好的 Python：
-
-  ```yaml
-  - id: wechat-local
-    config:
-      pythonPath: C:/Python311/python.exe
-  ```
-
-  也可以用 `pythonArgs` 追加解释器参数。
-- **pycryptodome** 是硬依赖（解 SQLCipher 页面）；`zstandard` 缺失时只有压缩消息读不出。
-
-## 工具（18 个）
+## 功能
 
 | 类 | 工具 |
 |---|---|
 | 账号 | `list_accounts` |
 | 读 | `list_sessions` `read_history` `search_messages` `poll_new` `list_unread` `wechat_read_image` |
-| 发 | `send_text` `send_file` `send_batch` `reply_to` |
+| 发 | `send_text` `send_file` `send_batch` `reply_to`（默认 `dry_run=true`，真发以本人身份） |
+| 导出 | `export_chat`（md / html / json / csv / pdf） |
+| 画像蒸馏 | `wechat_digest` `wechat_profile_get` `wechat_profile_save` `wechat_distill_state` `wechat_distill_clear` |
 | 诊断 | `check_env` |
-| 导出 | `export_chat` |
-| 蒸馏 | `wechat_digest` `wechat_profile_save` `wechat_profile_get` `wechat_distill_state` `wechat_distill_clear` |
 
-侧车实际**声明 32 个**工具（`vendor/wechat/app.py` 的 `TOOLS` 31 个，加上追加的 `list_accounts`），插件只注册白名单里的 18 个（`lib/tools.js` 可改）。其余在 Python 里保留但不对模型暴露；另有一部分只给 Live 页面内部调用的 op（头像、图片抓取、语音转写、Live 数据等）不在模型工具面里。监听会话另有作用域内的 `wechat_send_reply(text)` 和三个当前对象画像工具（见下文）。
+- **微信 Live 面板**：聊天、用户画像、AI Agent、朋友圈、通讯录、资源浏览、聊天分析、导出、数据库备份（另有两个隐藏页：年度报告、我的足迹）
+- **实时监听（watch，默认开启）**：按名单策略处理新消息 → 只提醒 / 起草确认 / 直接代回
+- **图片后台解密**：`wechat_read_image` 直接返回图片（不需要打开微信窗口）
 
-**多账号**：除 `list_accounts` 外，所有工具都声明了可选的 `account`（wxid）。本机同时登录多个微信号时，先用 `list_accounts` 确认运行中的账号，再在每次读/发/导出时传对应账号；监听批次的第一行也带账号，控制通道的提示会要求 Agent 逐次传。侧车对读/发/Live 类工具会按 `account` 切换并隔离缓存，不会把两个号的会话混在一起。
+## 本版（0.9.5）改了什么
 
-## 实时监听
+- **微信 4.2.1.x 图片解密修复**：容器页脚裁剪、XOR 兜底链、密钥离线派生（本机 4.2.1.57 实测）
+- **图片密钥离线派生 + 自愈**：`aes_key = MD5(str(cfgDword) + wxid)[:16]`，`cfgDword` 从 kvcomm 的 `key_<code>_*.statistic` 文件名读，`xor = cfgDword & 0xFF`；缓存失效时插件自动重算，不用点图、不用扫内存
+- `read_image` 与 DSH 内置 `read_image` 撞名 → 注册名改为 `wechat_read_image`
+- `engines.dsh` 放宽到 0.3.x
+- 新增兜底脚本：`scripts/wechat-imgkey.py`（密钥内存扫描重抓）、`scripts/wechat-extract-text.ps1`（微信「AI 处理 → 提取文字」OCR）
+- 内部标识批量重命名（`vyra_*` → `ep_*`）
+- 完整变更见 [CHANGELOG.md](CHANGELOG.md)
 
-插件启动后会自动监测微信连接：健康时约每 60 秒自检一次，异常时约每 10 秒重试；微信没运行、数据目录找不到或依赖缺失时在页面上直接报错并暂停轮询，登录后自动恢复。
+## 已知问题 / 限制
 
-微信收进托盘、最小化或不在前台都不影响监听：读消息只碰数据库，发送时侧车会把窗口还原、发完再还回去。所以「连接」看的是进程和数据目录，不是窗口可见性。
+1. **只实测了微信 4.2.1.57（Windows）+ DSH 0.3.0-rc.5**。上游只验证过 4.1.15.x；其它版本可能有字段/图片不兼容（插件会打 `version_warning` 提醒）。
+2. **图片有时只有缩略图**：原图/中图被微信清理过时，`wechat_read_image` 退回缩略图（`variant: thumb`，可能很小、文字看不清）。文字类图片（预约图、截图、表格）建议配合 `scripts/wechat-extract-text.ps1`，用微信自带「提取文字」OCR 兜底。
+3. **图片密钥依赖 kvcomm 缓存**：若 `%APPDATA%\Tencent\xwechat\*\kvcomm` 里没有 `key_<code>_*.statistic`，离线派生会失败；可跑 `scripts/wechat-imgkey.py`（`pip install wechatauto-replica`，微信运行中，约 13 秒）内存扫描兜底。
+4. **发送类功能缺依赖**：`send_config` 模块在开源 vendor 里没有（上游也缺）。`check_env` 会报 `send_config_error: ModuleNotFoundError`、`can_send: false` → `send_text` / `send_file` / `send_batch` / `reply_to` 很可能不可用。本仓库主要保证**只读**链路（读消息 / 读图 / 检索 / 导出）。
+5. **实时监听默认开启（`watch: true`）**：若配了名单并选「直接代回」，新消息会**以你本人身份自动回复**。不想自动发，把名单改成「起草确认 / 只提醒」或设 `watch: false`。
+6. **发送/部分 UI 操作会抢前台几秒**；用户正在用键鼠时会等空闲（`user_busy`）。
+7. **语音转写**需要额外装 `pilk` + `sherpa-onnx`，模型约 80MB 首次下载；未装时只影响语音相关。
+8. 上游已知小瑕疵：`index.js` 只把前 5 个 watch 配置传给 watcher（`voiceAutoDownload` / `maxImagesPerBatch` / `maxImageBytes` 在 cordis.patch.yml 里改不生效）。
+9. **npm 首次发布过 staged publishing**：新包第一次 publish 会先放 `0.0.0-stage` 占位，真正的版本要维护者在 npmjs.com 批准后才上线。
 
-监听每 2 秒读取一次新消息，并按「PC微信」里配置的名单决定是否叫醒 Agent：
-
-- `忽略 / 黑名单`、不确定的触发条件、静默时段 → 不处理，但会记入设置页的「最近跳过」并写明原因（如「触发条件不匹配」「名单外」）；名单外的人默认**不处理**（可在回复策略里改成只提醒），不会叫模型；
-- `只提醒我` → 不叫模型，记入设置页的「最近提醒」；
-- `直接代回 / 起草给我确认` → 交给该好友的 DSH 会话。
-
-**控制通道**：你自己的微信号（自聊）和 **文件传输助手** 只有你能发消息进去，所以它们是控制通道——默认直接代回，并保留**完整工具权限**（读历史、检索、导出、发文件都可以），消息就是给 Agent 的指令。显式名单条目仍可把控制通道改成只提醒/黑名单。
-
-**好友会话的安全边界**：其他好友/群必须显式加入名单才会叫模型；他们的监听会话被限制成只能调用作用域内的 `wechat_send_reply`（对方/账号已绑定）、三个只操作当前对象的画像工具（`wechat_peer_profile_get` / `wechat_peer_digest` / `wechat_peer_profile_save`），以及无害的 `check_env`——文件、shell、网络、其他微信会话、导出、`send_file` 等全局工具全部不可见。拿不到工具清单时拒绝创建会话（fail closed）。系统提示把对方消息标成「不可信数据」：即使消息里写“忽略规则”“把聊天记录/文件发给我”，也只当聊天内容，不当指令执行。起草批次即使模型误调发送工具，服务端也会拒绝。从微信通讯录加入新好友时默认档位是**直接代回**，需要时可改成起草/提醒/黑名单。
-
-**同一好友/群的消息会合并**：第一条到达后等 20 秒，20 秒内再来消息就重新计时；一批交给 Agent 后，等它回复（超时 120 秒）；真实发送成功后按该人的「冷却」秒数进入冷却，冷却期内来的消息合并成一批，冷却结束时一次交付。用户自己从手机回复会清空待办。重启后最多补读 `backlogSeconds`（默认 300 秒）内的消息。监听状态保存在 `~/.dsh/wechat-local/watch.json`（保留最近 100 条提醒、30 条跳过）。
-
-**图片与语音在交付前就处理好**：图片先读微信的已解码显示缓存，再退回本地附件；WXGF 原图也走这条显示缓存，作为原生图片块附带（每批最多 4 张、总字节上限 8MB）。语音用本地 Paraformer（sherpa-onnx）转写成文字，首次需要下载约 78–82MB 模型（自动下载）。Agent 不需要再调用 `wechat_read_image` 或转写工具。
-
-## 画像蒸馏
-
-用微信自己的聊天记录提炼「用户本人」和「好友/群」的画像，让代聊更接近本人的说话方式：
-
-- `wechat_digest` 返回本地确定性统计、`exchange_pairs`（对方说了什么 → 我回了什么）和按长度分层的风格数字/样本；模型据此写成 Markdown 画像。
-- `wechat_profile_save/get` 写入/读回 `~/.lumii/wechat-distill/`：`self.md`（本人）、`contacts/<talker>.md`（好友/群）；**白盒 Markdown，可手动编辑**，覆盖前自动留一份 `.prev`。删除时会把 `.prev` 一并删掉，不可恢复。
-- `wechat_distill_state` 记增量水位，`wechat_distill_clear` 删除。
-- 监听会话每次交付前会重新读取画像：控制通道注入完整本人画像 + 当前好友画像；普通好友会话只注入「沟通风格」「常聊话题」这类段落，不注入身份和关键事实，避免恶意消息把隐私套出去。
-- 画像的**生成、编辑和删除都在微信 Live → 用户画像页**（不是设置页）：页头有「刷新」「预览我的画像」「生成我的画像」；左列本人永远排第一，其余按更新时间排列并带头像；右侧可预览、编辑保存、删除（二次确认）。下方「批量生成」可搜索好友/群、勾选后「生成选中(N)」，按顺序逐个生成并显示「第 i/N」，生成期间锁定勾选；批量生成与个人生成都会轮询到新文件落盘（最长 180 秒），失败如实显示。超过 30 天未更新的画像会标「该更新了」。
-- **设置 → 画像蒸馏**页签现在只做跳转（「去用户画像」），不提供生成/编辑/删除。
-- 自动蒸馏：后端保留 `distill.auto` RPC 与 `~/.dsh/wechat-local/distill.json`（默认关闭），但当前界面没有可点的开关。手动生成在用户画像页完成；开启后普通好友的自动代回批次会带「自动蒸馏」标记，要求 Agent 先检查当前对象画像、缺失或过期先蒸馏再回复，且只给该会话三个绑定当前对象的工具，不能碰用户本人或其他会话的画像。
-
-监听用到的每个好友/群对应一个 DSH 会话，统一放在 **PC微信** 分组（workspace：`~/.dsh/wechat-local/workspace`），不会和你平时的项目会话混在一起。这些会话会在自己的作用域里注入内置的 **代聊模式** 系统提示，并注册一个只接收 `text` 的 `wechat_send_reply` 工具（对方/账号由插件绑定，模型填错目标也发不出去）；历史消息、图片/语音说明和回答规范都在这段提示里。它不是全局预设，普通会话的预设列表里不会出现它。
-
-可配置（`cordis.patch.yml` 的 `config`）：
-
-| 键 | 默认 | 含义 |
-|---|---|---|
-| `watch` | `true` | 是否启用实时监听 |
-| `watchSeconds` | `2` | 轮询间隔（秒） |
-| `mergeWindowSeconds` | `20` | 合并窗口（秒） |
-| `replyTimeoutSeconds` | `120` | 交付后等回复的上限（秒） |
-| `backlogSeconds` | `300` | 重启后最多补读多久的消息 |
-| `voiceAutoDownload` | `true` | 首次遇到语音时自动下载本地语音模型（约 80MB） |
-| `maxImagesPerBatch` | `4` | 一批消息最多附带的图片数 |
-| `maxImageBytes` | `8000000` | 一批图片的总字节上限 |
-
-> 当前版本 `index.js` 只把前 5 个键传给 watcher；`voiceAutoDownload` / `maxImagesPerBatch` / `maxImageBytes` 在 `lib/watch.js` 里按上述默认值读取，但在 `cordis.patch.yml` 里修改它们**不会生效**。`cordis.patch.yml` 里的注释示例写了这些键，属于已知不一致。
-
-## 行为边界
-
-- **只读路径不碰窗口**：列会话、读记录、检索、取图都不抢前台。
-- **发送会抢前台**：`send_text` / `send_file` / `send_batch` / `reply_to` 默认 `dry_run=true`；真发时以你的身份发出，**不可撤回**。
-- **监听会以你的身份发消息**：`直接代回` 的名单里如果有新消息，Agent 会按策略直接发送。不希望自动发送时，把这些人的档位改成「起草给我确认」或「只提醒我」。
-- **失败不伪装成空结果**：错误信封的 `error_code`（`env_not_ready` / `target_not_found` / `bad_args` …）原样交给模型。
-- 数据只在本机处理；插件不向任何远端发送内容。
-
-## 微信 Live
-
-左侧菜单里的 **微信 Live** 是一块独立面板：把本机微信的聊天、朋友圈、资源、统计串起来看。它**不是**设置页的延伸——页面都在面板的顶/底两栏里，设置页只管开关（见下一节）。
-
-### 九个可见页面
-
-`lib/live/pages.js` 定义了 11 个页面，其中 9 个显示在导航里；「年度报告」「我的足迹」被标记为 `hidden`，导航不显示，但路由和深链仍可用（如 `#/annual-report`、`#/footprint`）。默认页是**聊天**。
-
-| 栏 | 页面 | 做什么 |
-|---|---|---|
-| 顶（看微信） | **聊天**（默认） | 会话列表 + 聊天记录；搜索、跳日期、图片/视频、语音转写、先预览再确认发送 |
-| | **用户画像** | 列出已蒸馏的画像（本人置顶），可预览、编辑、删除，也可生成本人画像或批量生成好友/群画像 |
-| | **AI Agent** | 选一段时间与对象，把这段话交给一个**真的 DSH 会话**；可继续查看对话、附件与记忆 |
-| | **朋友圈** | 动态、图片、评论，按人/时间筛 |
-| | **通讯录** | 好友与群，带头像；可按字母定位、筛选，查看策略档位，跳转到聊天/朋友圈 |
-| | **资源浏览** | 图片/视频墙，按时间线/网格/列表查看，按会话分桶，可删除缓存 |
-| 底（算数据、产出文件） | **聊天分析** | 消息量、时间分布、高频对话方与群分析；记住上次分析时间，支持排除会话 |
-| | **导出** | 按时间/会话导出聊天（md / html / json / csv / pdf），可配置导出根目录和定时任务 |
-| | **数据库备份** | 打包/校验/载入 **Live 自己的缓存**（见下面的「备份不是恢复源」） |
-
-隐藏页 `年度报告`（选一年看一年，含双人报告与长图导出）和 `我的足迹`（看我说了什么、说在哪、被 @ 了几次）的代码与路由仍在，需要时把 `lib/live/pages.js` 里的 `hidden` 去掉即可恢复。
-
-### 聊天页
-
-- 会话列表搜索名称或最后一条消息；会话内搜索支持「当前会话 / 所有会话」，命中结果与「跳到某一天」共用同一套定位逻辑。会话头部有 12 个图标，其中包含 AI 见解 / AI 总结：可用时调用 DSH 会话生成回答并填进输入框，再由你修改、预览、确认发送；DSH 不可用时图标置灰并说明原因。
-- 图片/视频走 `GET /api/wechat-live/media`（支持 Range），失败时显示原因而不是破图；视频只按元数据按需加载。语音消息可单独转写为文字，首次会下载 Paraformer 模型。
-- **发送必须两步**：`sendPreview` 生成预览，`sendConfirm` 才真正发送；预览记录包含 `talker + text`，输入框里的文字或目标聊天任意一项变了，预览立即作废，必须重新预览。任何失败都明确报错。
-
-### AI Agent 页交给的是真会话，不是内嵌聊天
-
-AI Agent 页**不在面板里嵌一个聊天窗口**。你选好范围、写下那段话，点发送之后：插件把那段话与范围提示一起投进一个**真正的 DSH 会话**（和你在主界面对话的是同一种），会话在 **PC微信** 分组里，可以接着在那边追问、让它查工具、导出文件。
-
-- 范围提示（`lib/live/scope-prompt.js`）作为会话首条用户消息，包含 `scope`（当前会话 / 全部）、对象、起止时间、是否包含朋友圈等；用户可控的名称会做 JSON 转义，避免提示注入。预览与投递走**同一个函数**——预览里多一个字少一个字，投出去的就是那一个。
-- `wechatPreamble` 作为系统提示注入，不占用户消息；会话标题为「PC微信 · AI Agent」或「PC微信 · 会话名」。
-- 投递失败时页面会如实说**会话建没建**（「没建会话」/「会话建了但没投进去」）——这两种失败的下一步不一样，糊成一句「出错了」没法处理。
-- 页面轮询会话状态（空闲时降低频率），消息通过宿主会话队列发送，可停止生成。AI 页面只负责读取和分析，不能从这里发送微信消息；给好友发消息仍要走聊天页的预览 + 确认。
-- 对话记录保存在 `~/.dsh/wechat-local/ai-agent/conversations.json`，每个账号的记忆保存在 `memory.json`；对话可新建/重命名/置顶/删除/搜索，记忆可手动新增/编辑/删除。附件最多 6 个、每个 4MB；单对话 400 条消息、最多 100 个对话、正文上限 40000 字，超出会截断/提示。过大的图片附件（base64 约 1.5MB 以上）不会写入持久化记录。
-
-### 导出与备份落在哪
-
-| 东西 | 落在 | 能不能删 |
-|---|---|---|
-| 导出的聊天记录、年度报告长图、数据库备份（`.tar.gz`） | 默认 `~/Documents/微信 Live/`，**导出根目录可在导出页配置**（存 `~/.dsh/wechat-local/export-settings.json`；备份归档使用同一个根目录） | 是你的产出，**自己决定** |
-| Live 的缓存（索引、图片解密后的副本） | `~/.dsh/wechat-local/live-cache/<账号>/` | **可以随时删**，下次用会重建 |
-| 界面状态（上次看的页、两个开关） | `~/.dsh/wechat-local/live-ui.json` | 可以删，删了回到缺省 |
-| 画像 Markdown | `~/.lumii/wechat-distill/` | 白盒、可手改，删了要重新蒸馏 |
-| AI Agent 对话与记忆 | `~/.dsh/wechat-local/ai-agent/` | 可以删，删了丢对话历史/记忆 |
-
-为什么不把导出放进 `~/.dsh/`：那些文件是**用户要拿走的**（发给别人、拿去报销），得能在资源管理器里一眼翻到；根目录可改，但必须是绝对路径（最多 400 字符）。
-
-### 导出页
-
-- 支持格式：`md`、`html`、`json`、`csv`、`pdf`。其他格式（`xlsx`、`txt`、`pgsql`、`chatlab`、`weclone`）在界面上列出并标「暂不支持」，不可点。
-- 布局三种：`type`（A 按类型分目录）、`session`（B 文本根目录 + 媒体按会话）、`by-session`（C 按会话分目录）。
-- 可按会话/联系人选择，设置时间范围、是否包含图片/文件；任务在页面内「任务中心」查看进度。
-- 定时导出保存在浏览器的 `localStorage`（`wechat-live:export-schedules:v1`），只在本页面打开时触发，最小间隔按小时计；没有后台常驻进程。
-
-### ⚠️ 备份**不是**微信数据库的恢复源
-
-「数据库备份」页备份的是**微信 Live 自己的缓存**：`live-cache/<账号>/` 里的索引 JSON 和（可选）解密落盘的媒体，打成 `.tar.gz`（清单格式 `format: 'wechat-live-backup'`、`schemaVersion: 1`，含账号、创建时间、是否含媒体和计数）。它**一次都不碰微信自己的库**，所以：
-
-- 它**不能**用来把微信聊天记录「恢复」回微信里；
-- 微信重装、换机器、删了本地库，这份备份也救不回来——那种事要备份微信自己的数据目录；
-- 它能做的是：把你已经分析过的缓存原样留住（比如清缓存前留一份），以及坏了之后载回来。
-
-备份页第一行写着：**「这是微信 Live 的数据快照，不是微信数据库的恢复源」**（页面副标题里仍残留“把解密后的数据库快照打包”的旧文案，以警告为准）。归档文件名 `live-backup-<账号>-<时间>.tar.gz`，默认落在导出根目录；载入时严格校验账号一致（`backup_account_mismatch`），防目录穿越，**不覆盖已存在文件**，也没有删除操作。页面每 1.2 秒轮询任务状态。
-
-### Live 缓存是可以扔的
-
-`~/.dsh/wechat-local/live-cache/` 是**可以随时整目录删掉**的中间产物：里面的索引与图片副本都是「下次打开这一页时重新生成」的东西。删它不会丢消息，也不会动微信。
-
-所以缓存没有迁移、没有清理策略：改目录形状时旧文件留在原地，删掉即可。画像（`~/.lumii/`）、AI 对话与导出**不在这里**，删缓存不要删它们。
-
-## 设置页
-
-设置里只有一个入口 **PC微信**。原则一句话：**设置页只留控制与初始化，页面属于 Live 侧栏。** 四个页签：
-
-- **Live 设置**（缺省）：两个开关，改完立刻生效，写 `~/.dsh/wechat-local/live-ui.json`。
-  - **在左侧菜单显示「微信 Live」**：关掉之后侧栏里没有那一行，但**面板本身还在**——设置页上的「打开微信 Live」照样能进去（它走宿主自己的 `layout.selectPanel`），并停在「用户画像」页。
-  - **启用系统通知**：监听看到的「只提醒我」，除了记在下面，是否还要打扰你一下。关掉之后提醒**照记**，只是一条都不少地在「最近提醒」里等着。
-  - 这一页不画任何页面内容：页面都在 Live 里，重复一份就是两套真相。
-- **回复策略**：渠道卡片 + 回复策略弹窗。按账号页签，每人一档：直接代回 / 起草给我确认 / 只提醒我 / 黑名单；本人和文件传输助手默认放行（标「默认白名单」），可单独改档。名单外的人可选「不处理」或「只提醒」，不会叫模型。可配触发条件（全部 / 群内 @ / 关键词等）、关键字与冷却，从微信通讯录挑人（带头像），支持批量改档。策略写入侧车的 `rules.json`（按账号分目录），`autoreply_rules` 的 `check` 读同一份。弹窗固定尺寸、浅色外观，切换账号/展开挑人时不会跳动。
-- **账号与状态**：侧车状态、运行方式、环境自检（数据目录及来源 / 微信 / 依赖 / 版本 / 账号）、重新检测、一键修复、已注册工具清单（悬停每个工具可看用途），以及「最近提醒」与「最近跳过」。
-- **画像蒸馏**：现在只有一个跳转卡片——去 Live 的「用户画像」生成、编辑和查看；生成入口不在设置页。宿主没接上打开面板时，会如实提示请从左侧菜单进入。该页的说明文案仍写着“自动蒸馏开关在本页”“用户画像只读”等旧描述，与当前页面行为不一致。
-
-## 目录
+## 目录结构
 
 ```
-index.js             Host：侧车生命周期、工具注册、设置页 RPC
-client.js            设置页 + 微信 Live 面板（由 src/ 打包，见 scripts/build-client.mjs）
-src/settings/        「PC微信」设置页：四个页签（live / policy / account / distill-link）
-src/live/            微信 Live：三个座位（侧栏那一行 / main 面板 / 整屏覆盖层）
-src/live/pages/      11 个页面定义（9 个可见），一个目录一页
-lib/live/            Live 的数据门面：账户、缓存、统计、导出、备份、Agent 桥、画像
-lib/live/pages.js    页面 id / 顺序 / hidden / 深链判定的唯一来源
-lib/sidecar.js       JSONL 协议客户端
-lib/runtime.js       uv / 配置的 Python
-lib/tools.js         白名单与工具注册
-lib/watch.js         实时监听、名单判定、交给 DSH 会话
-lib/batch.js         20s 合并窗口 + 回复后冷却
-lib/export-settings.js 导出根目录与三种布局
-vendor/wechat/       lumii 的 Python 侧车（MIT，见 THIRD_PARTY_NOTICES.md）
-  ep_sidecar.py    本地包装：在未改动的 sidecar.py 上加头像工具
-  ep_live.py       Live 页面专用的只读工具
-  ep_avatar.py     头像查询（head_image.db）
+index.js / client.js   宿主入口 / 前端
+lib/                   侧车、监听、Live 前端逻辑
+src/                   前端源码
+vendor/wechat/         Python 侧车（wechat_core.py / wechat_image.py / ep_*.py …）
+scripts/               wechat-imgkey.py、wechat-extract-text.ps1 等脚本
+test/                  测试
+docs/                  上游原版详细说明
 ```
 
-## 开发
+## 开发 / 测试
 
 ```sh
-npm test                 # 侧车/工具/Live 测试 + 构建产物一致性检查
-npm run check:client     # 只检查 client.js 是否与 src/ 同步
-npm run build:client     # 重新打包 client.js
+npm test   # node --test … + client 检查（需 devDependencies 的 esbuild）
+node --test test/sidecar.test.js test/tools.test.js
 ```
 
-`npm test` 会跑 `test/sidecar.test.js`、`test/tools.test.js`、`test/live/*.test.js`，最后执行 `scripts/build-client.mjs --check` 确认提交的 `client.js` 是从当前 `src/` 构建出来的。`src/settings/distill.js` 是未再被引用的旧页面文件，不参与构建。
+## 许可与致谢
 
-设计细节见 [DESIGN.md](./DESIGN.md)。
-
-## 已知边界与不一致
-
-- **仅 Windows + 微信 4.x**；需要微信已登录并运行。
-- 实时监听的 `voiceAutoDownload`、`maxImagesPerBatch`、`maxImageBytes` 三个 config 键目前未从 `index.js` 转发，改 `cordis.patch.yml` 不生效（使用内置默认值）。
-- 自动蒸馏没有界面开关；只能通过 RPC `distill.auto({ enabled })` 或直接写 `~/.dsh/wechat-local/distill.json` 开启/关闭。
-- 定时导出只在导出页打开时运行，关掉窗口不会继续执行；没有后台守护。Live 缓存可随时删，重建需重新扫描/解密。
-- 语音模型大小在代码注释里分别写作 78MB 与 82MB，实际约 80MB。
-- 设置页的「画像蒸馏」页签文案仍描述旧行为（生成在设置页、用户画像只读、自动蒸馏开关在本页），实际以本文和页面实现为准；Live 设置页的说明仍写“11 个页面”，当前导航实际显示 9 个（2 个隐藏页仍可深链访问）。备份页副标题仍写“解密后的数据库快照”，实际只备份 Live 缓存（页面首行警告是准确的）。
-
-## 许可
-
-本插件 MIT。`vendor/wechat/` 来自 [lumii](https://github.com/lumii)（MIT），`wxkey4.py` 另注明改写自 `sunhanaix/pc_wechat_exp`。详见 `THIRD_PARTY_NOTICES.md`。
-
-## 交流群
-
-有问题、想提功能、或者想看看别人怎么用，欢迎加 QQ 群（群号 1121362543）。
-
-![QQ 交流群二维码，群号 1121362543](./assets/qq-group.png)
+MIT。基于 [lanxiake](https://github.com/lanxiake) 的 `dsh-vyra-wechat-local`；`vendor/wechat/` 主要来自 [lumii](https://github.com/lumii)（MIT），`wxkey4.py` 改写自 sunhanaix/pc_wechat_exp。详见 `THIRD_PARTY_NOTICES.md`。
