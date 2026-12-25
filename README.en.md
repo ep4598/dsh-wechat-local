@@ -19,6 +19,157 @@ Requirements:
   - no uv? set `config.pythonPath` in `cordis.patch.yml` to a `python.exe` that has both packages
 - DSH `0.3.0-rc.x` (also `0.2.2-rc.x`)
 
+## Getting started
+
+Once installed you don't need to memorise commands: open a normal DSH conversation and say what you want in plain language; the agent picks the tool. A good first message is "check the WeChat plugin environment" (`check_env`); with several accounts, start with "list my WeChat accounts" (`list_accounts`).
+
+- `--profile web` in the install command is only an example — **use the profile you actually launch DSH with** (the desktop app usually uses `desktop`).
+- Restart DSH once if the tools or the panel don't show up. The left sidebar should show **微信 Live** (WeChat Live). If it doesn't, go to **Settings → 微信 Live → Live 设置** and turn on “在左侧菜单显示「微信 Live」”.
+- The plugin reads the PC WeChat that is **logged in and running** on this machine. On `env_not_ready`, check WeChat is logged in, then ask the agent to run `check_env`.
+
+### What you want → what to say
+
+| Goal | Say to the agent | Tool behind it |
+|---|---|---|
+| List chats / find a person | “Who did I chat with recently?” “Find the chat with Ming” | `list_sessions` (optional `query`) |
+| Read chat history | “Read my last 20 messages with Ming” | `read_history` (`talker`, `limit`, `before_ts`) |
+| Search old messages | “Search WeChat for who mentioned ‘reimbursement’” | `search_messages` (`keyword`, optional `talker` / `since` / `until`) |
+| Look at an image | “Show me the picture Ming sent” | `wechat_read_image` (`talker` + `local_id` + `ts`) |
+| Export | “Export my chat with Ming as Markdown to `D:\wechat-export`” | `export_chat` (`out_dir` required; optional `format` / `split`) |
+| Unread / new messages | “What haven't I replied to?” | `list_unread`, `poll_new` |
+| Browse directly | Click **微信 Live** in the left sidebar | chat, profiles, AI Agent, moments, contacts, media browser, analytics, export, DB backup |
+
+### Example 1: find a chat → read history
+
+> You say: “Find my WeChat chat with Ming and read the last two messages.”
+
+The agent calls `list_sessions`; arguments and result (the result is a JSON text block; **all names / wxids / timestamps below are made-up, anonymised sample data**):
+
+```json
+{"query": "Ming"}
+```
+
+```json
+[
+  {
+    "talker": "wxid_demo_aming",
+    "name": "Ming",
+    "last": "The meeting tomorrow moved to 10",
+    "unread": 1,
+    "ts": 1798161200
+  }
+]
+```
+
+Then it uses the returned `name` (or `talker`) with `read_history`:
+
+```json
+{"talker": "Ming", "limit": 2}
+```
+
+```json
+{
+  "talker": "wxid_demo_aming",
+  "name": "Ming",
+  "count": 2,
+  "messages": [
+    {
+      "time": "2026-12-25 09:12:03",
+      "ts": 1798161123,
+      "type": 1,
+      "text": "The meeting tomorrow moved to 10",
+      "account": "wxid_demo_me",
+      "local_id": 1024,
+      "talker": "wxid_demo_aming",
+      "name": "Ming",
+      "from_me": false,
+      "sender": "Ming",
+      "sender_id": "wxid_demo_aming"
+    },
+    {
+      "time": "2026-12-25 09:13:20",
+      "ts": 1798161200,
+      "type": 1,
+      "text": "Got it",
+      "account": "wxid_demo_me",
+      "local_id": 1025,
+      "talker": "wxid_demo_aming",
+      "name": "Ming",
+      "from_me": true,
+      "sender": "我",
+      "sender_id": "wxid_demo_me"
+    }
+  ],
+  "cursor": 1798161123,
+  "has_more": true
+}
+```
+
+Notes: `messages` is in chronological order; `cursor` is the `ts` of the oldest message on this page — say “go back one page” and the agent calls again with `before_ts: cursor`. A message longer than 400 characters also carries `text_len` / `text_more` (`text` is only the first 400 characters).
+
+### Example 2: search, image, export
+
+```json
+{"keyword": "reimbursement", "since": 1796054400, "limit": 20}
+```
+
+`keyword` in `search_messages` may be empty when combined with `since` / `until`; the result is `{keyword, count, offset, limit, scanned_per_talker, truncated, messages}`. `truncated: true` means some chats hit the scan cap — narrow the time range and search again.
+
+```json
+{"talker": "Ming", "local_id": 1024, "ts": 1798161123}
+```
+
+`wechat_read_image` (**not** DSH's built-in `read_image`) returns a real image content block plus a metadata text block:
+
+```json
+{
+  "talker": "wxid_demo_aming",
+  "local_id": 1024,
+  "ts": 1798161123,
+  "path": "C:\\Users\\<you>\\AppData\\Local\\Temp\\lumii-wechat-mcp\\image\\hd_demo.jpg",
+  "bytes": 182304,
+  "variant": "hd"
+}
+```
+
+Take `local_id` from `read_history`; pass `ts` to avoid the same id in another year. `variant: "thumb"` means the original/mid-size image was cleaned by WeChat and only a thumbnail is left.
+
+```json
+{"talker": "Ming", "out_dir": "D:\\wechat-export", "format": "md"}
+```
+
+`export_chat` writes `D:\wechat-export\Ming\chat.md` (`format` can be `html` / `json` / `csv` / `pdf`; `split: "month"` splits by month):
+
+```json
+{
+  "out_dir": "D:\\wechat-export",
+  "dir": "D:\\wechat-export\\Ming",
+  "session": "Ming",
+  "format": "md",
+  "split": "none",
+  "messages": 123,
+  "files_written": ["Ming\\chat.md"],
+  "bytes": 18234,
+  "truncated": false,
+  "media_report": {"image_exported": 0, "image_missing": 0, "…": "fields omitted"},
+  "stats": {"…": "fields omitted"}
+}
+```
+
+> When unsure about the size, ask the agent to run `preview_export` first. Exports contain your private chats — don't share them casually.
+
+### The WeChat Live panel
+
+**微信 Live** in the left sidebar is a standalone panel (not a settings page): its top navigation leads to chat, profiles, AI Agent, moments, contacts, media browser, analytics, export and DB backup. It works without calling a tool first. If the sidebar entry is missing, go to **Settings → 微信 Live → Live 设置**, turn on “在左侧菜单显示「微信 Live」”, or click “打开微信 Live” there.
+
+### Before you start
+
+- **Sending only validates by default**: `send_text` / `send_file` / `send_batch` / `reply_to` default to `dry_run=true`; a real send (as you, irreversible) only happens when you clearly ask for it and the agent passes `dry_run=false`.
+- **Watch is on by default** (`watch: true`): if a reply-policy entry is set to “auto-reply”, new messages can be answered for you. Switch entries to draft/notify or turn watching off if you don't want that.
+- **Multiple accounts need `account`**: run `list_accounts` first and have the agent pass the matching `account` on every call, or it may read another account.
+- **Privacy**: data stays on this machine; exports, profiles and the Live cache stay here too, while the plaintext mirror under `%TEMP%\lumii-wechat-mcp` is cleaned up when the sidecar exits and on the next start (since 0.9.6).
+- See “Known issues / limitations” below for missing images/voice and unavailable sending, etc.
+
 ## Features
 
 | Area | Tools |

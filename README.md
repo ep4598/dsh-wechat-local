@@ -19,6 +19,157 @@ dsh plugin --profile web add dsh-wechat-local
   - 没有 uv：在 `cordis.patch.yml` 的 `config.pythonPath` 填一个装了这两个包的 `python.exe`
 - DSH `0.3.0-rc.x`（也兼容 `0.2.2-rc.x`）
 
+## 新手用法
+
+装好后不用背命令：在 DSH 里开一个普通会话，直接用自然语言说要做什么，Agent 会去调下面的工具。第一次可以先说「检查一下微信插件环境」（`check_env`）；多开时先说「列一下微信账号」（`list_accounts`）。
+
+- 上面安装命令里的 `--profile web` 只是示例，**换成你启动 DSH 用的 profile**（桌面版通常是 `desktop`）。
+- 装完若看不到工具或面板，重启一次 DSH。左侧栏应出现 **微信 Live**；没有的话去 **设置 → 微信 Live → Live 设置**，打开「在左侧菜单显示「微信 Live」」。
+- 插件只读本机**已登录、正在运行**的 PC 微信。报 `env_not_ready` 时先确认微信已登录，再让 Agent 调 `check_env` 看具体原因。
+
+### 常见需求 → 直接这么说
+
+| 想做什么 | 对 Agent 说 | 背后调用的工具 |
+|---|---|---|
+| 看有哪些会话 / 找某个人 | 「我最近和谁聊过？」「找一下阿明的会话」 | `list_sessions`（可带 `query`） |
+| 读聊天记录 | 「读一下我和阿明最近 20 条聊天」 | `read_history`（`talker`、`limit`、`before_ts`） |
+| 搜旧消息 | 「在微信里搜一下谁提过『报销』」 | `search_messages`（`keyword`，可带 `talker` / `since` / `until`） |
+| 看图片 | 「看看阿明发的这张图」 | `wechat_read_image`（`talker` + `local_id` + `ts`） |
+| 导出 | 「把和阿明的聊天导出成 Markdown 到 `D:\微信导出`」 | `export_chat`（`out_dir` 必填，可带 `format` / `split`） |
+| 看未读 / 新消息 | 「我有哪些没回？」 | `list_unread`、`poll_new` |
+| 直接浏览 | 左侧栏点 **微信 Live** | 聊天、用户画像、AI Agent、朋友圈、通讯录、资源浏览、聊天分析、导出、数据库备份 |
+
+### 例 1：找会话 → 读历史
+
+> 你说：「找一下阿明的微信会话，看看最近两条聊了什么」
+
+Agent 先调 `list_sessions`，参数与返回（返回是 JSON 文本块；下面**示例数据已脱敏**，名字 / wxid / 时间都是编的）：
+
+```json
+{"query": "阿明"}
+```
+
+```json
+[
+  {
+    "talker": "wxid_demo_aming",
+    "name": "阿明",
+    "last": "明天的会改到十点",
+    "unread": 1,
+    "ts": 1798161200
+  }
+]
+```
+
+再拿返回的 `name`（或 `talker`）调 `read_history`：
+
+```json
+{"talker": "阿明", "limit": 2}
+```
+
+```json
+{
+  "talker": "wxid_demo_aming",
+  "name": "阿明",
+  "count": 2,
+  "messages": [
+    {
+      "time": "2026-12-25 09:12:03",
+      "ts": 1798161123,
+      "type": 1,
+      "text": "明天的会改到十点",
+      "account": "wxid_demo_me",
+      "local_id": 1024,
+      "talker": "wxid_demo_aming",
+      "name": "阿明",
+      "from_me": false,
+      "sender": "阿明",
+      "sender_id": "wxid_demo_aming"
+    },
+    {
+      "time": "2026-12-25 09:13:20",
+      "ts": 1798161200,
+      "type": 1,
+      "text": "收到",
+      "account": "wxid_demo_me",
+      "local_id": 1025,
+      "talker": "wxid_demo_aming",
+      "name": "阿明",
+      "from_me": true,
+      "sender": "我",
+      "sender_id": "wxid_demo_me"
+    }
+  ],
+  "cursor": 1798161123,
+  "has_more": true
+}
+```
+
+要点：`messages` 按时间正序；`cursor` 是本页最老一条的 `ts`，要看更早的就说「再往前翻一页」——Agent 会带上 `before_ts: cursor` 再调一次。单条文本超过 400 字时还会带 `text_len` / `text_more`（`text` 只是前 400 字）。
+
+### 例 2：搜消息、读图、导出长这样
+
+```json
+{"keyword": "报销", "since": 1796054400, "limit": 20}
+```
+
+`search_messages` 的 `keyword` 可以留空，配合 `since` / `until` 翻时间范围；返回 `{keyword, count, offset, limit, scanned_per_talker, truncated, messages}`。`truncated: true` 表示有会话撞到扫描上限，应缩小时间范围再搜。
+
+```json
+{"talker": "阿明", "local_id": 1024, "ts": 1798161123}
+```
+
+`wechat_read_image`（**不是** DSH 内置的 `read_image`）会返回一个真正的图片内容块，外加一份元信息文本块：
+
+```json
+{
+  "talker": "wxid_demo_aming",
+  "local_id": 1024,
+  "ts": 1798161123,
+  "path": "C:\\Users\\<你>\\AppData\\Local\\Temp\\lumii-wechat-mcp\\image\\hd_demo.jpg",
+  "bytes": 182304,
+  "variant": "hd"
+}
+```
+
+`local_id` 用 `read_history` 返回的那条，`ts` 用来避免跨年份撞号；`variant: "thumb"` 表示原图/中图已被微信清掉，只剩缩略图。
+
+```json
+{"talker": "阿明", "out_dir": "D:\\微信导出", "format": "md"}
+```
+
+`export_chat` 会在 `D:\微信导出\阿明\` 下写 `chat.md`（`format` 可换 `html` / `json` / `csv` / `pdf`；`split: "month"` 按月分段）：
+
+```json
+{
+  "out_dir": "D:\\微信导出",
+  "dir": "D:\\微信导出\\阿明",
+  "session": "阿明",
+  "format": "md",
+  "split": "none",
+  "messages": 123,
+  "files_written": ["阿明\\chat.md"],
+  "bytes": 18234,
+  "truncated": false,
+  "media_report": {"image_exported": 0, "image_missing": 0, "…": "字段有删节"},
+  "stats": {"…": "字段有删节"}
+}
+```
+
+> 不确定规模时先让 Agent 用 `preview_export` 预览；导出的文件含你的私人聊天，别随手分享。
+
+### 微信 Live 面板
+
+左侧栏的 **微信 Live** 是独立面板（不是设置页）：顶部导航可切到聊天、用户画像、AI Agent、朋友圈、通讯录、资源浏览、聊天分析、导出、数据库备份，点开就能看，不需要先让 Agent 调工具。侧栏没有这一项时，去 **设置 → 微信 Live → Live 设置** 打开「在左侧菜单显示「微信 Live」」，或直接点那里的「打开微信 Live」。
+
+### 用之前要知道
+
+- **发送默认只校验**：`send_text` / `send_file` / `send_batch` / `reply_to` 默认 `dry_run=true`；要真发必须明确说，Agent 才会传 `dry_run=false`（以你本人身份发出，不可撤回）。
+- **实时监听默认开着**（`watch: true`）：若在「回复策略」里配了名单并选「直接代回」，新消息会被自动回复。不想这样就把名单改成「起草确认 / 只提醒」或关掉监听。
+- **多开必须带 `account`**：先用 `list_accounts` 查账号，再让 Agent 每次传对应的 `account`，否则可能读到另一个号。
+- **隐私**：数据只在本机处理；导出文件、画像、Live 缓存留在本机，`%TEMP%\lumii-wechat-mcp` 里的明文镜像在 sidecar 退出/下次启动时清理（0.9.6 起）。
+- 图片 / 语音取不到、发送不可用等限制见下面的「已知问题 / 限制」。
+
 ## 功能
 
 | 类 | 工具 |
