@@ -1,0 +1,22 @@
+# One row: the host half spawns the vendored Python sidecar and registers its tools.
+#
+# The interpreter comes from uv (`uv run --with pycryptodome --with zstandard`) by default.
+# Point `pythonPath` at an existing Python that already has pycryptodome + zstandard to override:
+#
+#   - id: wechat-local
+#     config:
+#       pythonPath: C:/Python311/python.exe
+# Real-time watch knobs (defaults shown):
+#
+#   config:
+#     watch: true              # poll for new messages and apply the reply policy
+#     watchSeconds: 2          # poll interval
+#     mergeWindowSeconds: 20   # per-peer debounce; each new message restarts it
+#     replyTimeoutSeconds: 120 # after delivery, wait this long for the agent's reply
+#     backlogSeconds: 300      # on restart, replay at most this much history
+#     voiceAutoDownload: true  # fetch the ~78MB local ASR model on the first voice
+#     maxImagesPerBatch: 4     # native images attached to one prompt
+#     maxImageBytes: 8000000
+- insert:
+    - id: wechat-local
+      name: 'dsh-wechat-local'
