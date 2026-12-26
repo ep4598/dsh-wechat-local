@@ -7,6 +7,7 @@
 - **移除**前端与「复刻微信」层：`client.js`、`src/`（Live 面板 + 设置页）、`lib/live/*`、`lib/watch.js`、`lib/batch.js`、`locale/`，以及 `/api/wechat-live/*`、媒体/头像/朋友圈路由。
 - **移除**后台能力：watch 实时监听/代聊、AI Agent 桥、画像蒸馏（wechat_digest / wechat_profile_* / wechat_distill_*）、知识库（kb_*）、标签（tag_*）、自动回复（autoreply_*）、发送族（send_text / send_file / send_batch / reply_to / repair_env）。
 - **Python 侧车**：`ep_sidecar.py` 去掉 ep_live / ep_sns / ep_avatar / ep_image / ep_voice 注入；`app.py` 的 TOOLS / DISPATCH 收敛到 12 个只读工具，`check_env` 改为只读自检（不再依赖 wechat_sender）；删除 `wechat_sender.py` / `wechat_tags.py` / `autoreply.py` / `knowledge.py` / `localstore.py` 及窗口自动化脚本。
+- **清死代码**：`app.py` 再删掉 33 个已从 DISPATCH 摘除的函数（`tool_send` / `tool_reply` / `tool_tag_*` / `tool_kb_*` / `tool_ar_*` / `tool_digest` / `tool_distill_*` / `tool_profile_*` / `tool_repair_env` / `_hook_send` / `_send_with_retry` / `_code_of` 等）、旧的 `_CORE/_MEDIA/_WATCH/_TAGS/_DISTILL/_KB_AR/_HOOK` 指令常量，以及 `main()` 里的 `--tag-worker` 分支。
 - **保留**：`list_accounts` / `list_sessions` / `read_history` / `search_messages` / `list_unread` / `poll_new` / `read_image`（注册名 `wechat_read_image`）/ `transcribe_voice` / `preview_export` / `export_chat` / `check_env` / `locate_db`。
 - 宿主 `index.js` 精简为「spawn 侧车 + 注册工具 + 最小管理 RPC（status/restart/diagnose/accounts）」；`package.json` 移除 client 构建与 esbuild 依赖，版本升 1.0.0。
 - 测试面收敛：删除覆盖已移除功能的测试，保留 `sidecar` / `tools` / `sidecar-epipe` / `mirror-gc` / `wxinstances`。

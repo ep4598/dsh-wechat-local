@@ -199,49 +199,6 @@ def _fail(error_code, message, **extra):
     return out
 
 
-def _code_of(detail):
-    """把发送层的中文 detail 归一到**稳定错误码**（Agent 据此决策，不必字符串匹配）。
-
-    码表与 `wechat_sender.py` 实际返回的 detail 文案一一对应——改发送层文案时必须同步改这里，
-    改错不会报错、只会静默退化成 `unknown`（Agent 就不再重试了）。
-
-    """
-    d = detail or ""
-    if "用户正在使用电脑" in d:
-        return "user_busy"
-    if "环境前置检查" in d or "窗口前置检查" in d or "找不到微信主窗口" in d:
-        return "env_not_ready"
-    if "busy" in d or "正在进行" in d:
-        return "busy"
-    if "未找到要引用的消息" in d:
-        return "quote_not_found"
-    if "菜单里未找到" in d:
-        return "menu_not_found"
-    if "剪贴板写入失败" in d:
-        return "clipboard_failed"
-    if "文件不存在" in d:
-        return "attachment_missing"
-    if "附件未落地" in d or "文件对话框" in d or "「发送文件」" in d or "参考系" in d:
-        # 附件后台化后的新文案（点「发送文件」→ 驱动文件对话框那条路）都归到同一个码：
-        # 它们的语义就是「附件没能进输入框」，且都是可重试的临时 UI 故障，不必新开码。
-        return "attachment_not_landed"
-    if "输入未落地" in d or "投递输入失败" in d:
-        return "input_not_landed"
-    if "目标会话未确认" in d:
-        return "target_unconfirmed"
-    if "更像其它会话" in d or "校验失败" in d or "不通过" in d:
-        return "verification_failed"
-    if "输入框未清空" in d:
-        return "send_unconfirmed"
-    if "未见新消息" in d:
-        return "send_not_confirmed"
-    if "为空" in d:
-        return "bad_args"
-    if "未找到" in d:
-        return "not_found"
-    return "unknown"
-
-
 # 错误码 → 发送前状态机的**档位**：让 Agent 一眼看出卡在「环境/窗口/目标/输入/发送」哪一道。
 # 与 `wechat_sender.preflight` 的 stage 一致（proc/window/restore/size/foreground 归到 env/window）。
 _STAGE_BY_CODE = {
@@ -272,53 +229,6 @@ def _stage_of(code):
     return _STAGE_BY_CODE.get(code or "", "unknown")
 
 
-def _send_with_retry(send_fn, max_retries=2, retry_delay=0.5):
-    """发送重试包装器（P0-B 增强）。
-
-    策略：只重试「**确实没发出去**」的临时性失败——发送层的 `_type_and_check` 每次都会
-    先 Ctrl+A/Delete 清空输入框，所以重来一遍不会把文字粘两遍。语义存疑的
-    `send_not_confirmed`（已回车、库里没看到）**绝不自动重试**：可能已经发出去、
-    重试就是给好友发第二遍。
-
-    返回：(ok, detail, attempts) 元组
-    """
-    import time
-
-    RETRIABLE_CODES = {"input_not_landed", "send_unconfirmed", "attachment_not_landed",
-                       "busy", "clipboard_failed", "verification_failed"}
-    # `user_busy` 也在这里：重试只会再等满一个 max_wait，用户没停手就是白等。
-    NON_RETRIABLE_CODES = {"env_not_ready", "target_unconfirmed", "quote_not_found",
-                           "menu_not_found", "bad_args", "send_not_confirmed",
-                           "attachment_missing", "not_found", "target_not_found",
-                           "user_busy"}
-
-    last_ok, last_detail = False, ""
-    for attempt in range(1, max_retries + 1):
-        ok, detail = send_fn()
-        last_ok, last_detail = ok, detail
-
-        if ok:
-            suffix = f"（第 {attempt} 次尝试成功）" if attempt > 1 else ""
-            return True, detail + suffix, attempt
-
-        error_code = _code_of(detail)
-        if error_code in NON_RETRIABLE_CODES:
-            return False, detail + f"（不可重试的错误：{error_code}）", attempt
-        if error_code not in RETRIABLE_CODES:
-            return False, detail + "（未知错误类型，不自动重试）", attempt
-
-        if attempt < max_retries:
-            log(f"发送失败（{error_code}），{retry_delay}s 后重试（{attempt}/{max_retries}）...")
-            try:                       # 重试也要让界面看得见（否则用户只看到卡片一直转）
-                import wechat_sender as _ws
-                _ws._progress(f"发送未成功（{error_code}），准备第 {attempt + 1}/{max_retries} 次尝试")
-            except Exception:
-                pass
-            time.sleep(retry_delay)
-
-    return False, last_detail + f"（已重试 {max_retries} 次，仍失败）", max_retries
-
-
 def tool_sessions(args):
     """列出会话；带 query 时按关键词过滤（让 Agent 在发送前就能拿到**确切名字/talker**）。
 
@@ -332,17 +242,6 @@ def tool_sessions(args):
                 if q in r["name"].lower() or q in r["talker"].lower()
                 or q in (r.get("last") or "").lower()]
     return rows
-
-
-def tool_contacts(args):
-    """通讯录（好友 + 群聊）；`query` 按名字/备注/微信号模糊过滤。
-
-    客户端「从微信里挑人」用它，而不是 `list_sessions`——后者只看得到聊过的人。
-    只注册进 DISPATCH（客户端直接调），不进 TOOLS：这是设置页的候选来源，不是给
-    模型多开一个工具面。
-    """
-    kw = str((args or {}).get("query") or "").strip()
-    return core.contact_book(keyword=kw)
 
 
 def tool_history(args):
@@ -437,248 +336,11 @@ def tool_poll(args):
     return core.poll(int(args.get("since_ts") or 0))
 
 
-def _current_account():
-    try:
-        return core.self_wxid()
-    except Exception:
-        return None
-
-
 def _display_name(talker):
     try:
         return core.names().get(talker) or talker
     except Exception:
         return talker
-
-
-def _bind_send_account(account):
-    """发送前把**读库账号**也切到发送账号。
-
-    `send_text` 的目标校验拿 `core.names()` 做「聊天头部更像谁」的反证；读的是另一个
-    账号的通讯录时，那里只要有个同名会话就会判成歧义、直接 fail-closed。实测：从 Alice
-    给 小王 发，若此前没读过 Alice 的库，反证 hr=1.00，100% 拒绝发送。
-    """
-    try:
-        core.set_account((account or "").strip() or None)
-    except Exception:
-        pass
-
-
-def _merge_hook_extras(out, hook):
-    """把 hook 的补充字段（`visible_in_client` / `hint`）透传给调用方。
-
-    这两个字段是「消息在客户端聊天记录里看不看得到」的唯一来源：内置端点自己落库，
-    第三方注入端点通常看不到。丢掉它，调用方就得靠猜。
-    """
-    if hook:
-        for k in ("visible_in_client", "hint"):
-            if k in hook:
-                out[k] = hook[k]
-    return out
-
-
-def _hook_send(kind, talker, value, account=None):
-    """background 模式优先走 hook。返回 None = 没走 hook（调用方回退窗口投递）。
-
-    只有「hook 完全不可用」才回退；一旦请求发出去，失败结果原样返回——
-    再回退一次窗口投递就可能给好友发第二遍。
-    """
-    try:
-        import send_config as _sendcfg
-        if _sendcfg.get_mode() != "background":
-            return None
-    except Exception:
-        return None
-    try:
-        import wechat_hook
-        if not wechat_hook.endpoints():
-            # 端点没起来 → 按配置试着拉一次（配置了启动命令才会真动）。
-            # 不这么做的后果：配了 background 却一直静默回退窗口投递，看不出原因。
-            ok, why = wechat_hook.ensure_service()
-            if not ok:
-                log(f"hook 未就绪，回退窗口投递：{why}")
-                return None
-        res = (wechat_hook.try_send_text(talker, value, account=account) if kind == "text"
-               else wechat_hook.try_send_file(talker, value, account=account))
-    except Exception as e:                      # hook 模块坏了不该拖死发送
-        log(f"hook 不可用，回退窗口投递：{type(e).__name__}: {e}")
-        return None
-    if not res or res.get("_fallback"):
-        return None
-    return res
-
-
-def tool_send(args):
-    talker, err = _resolve_or_error(args.get("talker"))
-    if err:
-        return _fail("target_not_found", err)
-    text = args.get("text") or ""
-    if not text:
-        return _fail("bad_args", "text 为空")
-    dry = args.get("dry_run")
-    dry = True if dry is None else bool(dry)
-    import wechat_sender
-    account = (args.get("account") or "").strip() or None
-
-    _bind_send_account(account)
-    with wechat_sender.target(account):
-        hook = None if dry else _hook_send("text", talker, text, account=account)
-        if hook is not None:
-            ok, detail, attempts = hook["ok"], hook["detail"], 1
-        elif not dry:
-            # P0-B 增强：真实发送时启用重试
-            ok, detail, attempts = _send_with_retry(
-                lambda: wechat_sender.send_text(text, talker, dry_run=False),
-                max_retries=2
-            )
-            # P1 增强：标记工具内部是否已重试
-            if attempts > 1:
-                wechat_sender._record_diagnostics(retry_attempted=True)
-        else:
-            # dry_run 不重试
-            ok, detail = wechat_sender.send_text(text, talker, dry_run=True)
-            attempts = 1
-
-    out = {"ok": ok, "detail": detail, "talker": talker, "name": _display_name(talker),
-           "target_account": account or _current_account(),
-           "dry_run": dry, "text": text[:120], "via": "hook" if hook else "uia"}
-    if hook and hook.get("account"):
-        out["account"] = hook["account"]
-    _merge_hook_extras(out, hook)
-    if attempts > 1:
-        out["attempts"] = attempts  # 标记重试次数
-    if not ok:
-        out["error_code"] = (hook or {}).get("error_code") or _code_of(detail)
-        out["stage"] = _stage_of(out["error_code"])
-        if hook is None:
-            out["shot"] = wechat_sender.last_shot()
-            # P1 增强：附加结构化诊断数据
-            diag = wechat_sender.last_diagnostics()
-            if diag:
-                out["diagnostics"] = diag
-        # P0-B 增强：失败时给出可操作的修复建议
-        out["suggestion"] = _get_fix_suggestion(out["error_code"])
-    return out
-
-
-def tool_send_file(args):
-    talker, err = _resolve_or_error(args.get("talker"))
-    if err:
-        return _fail("target_not_found", err)
-    path = args.get("path") or ""
-    if not path:
-        return _fail("bad_args", "path 为空")
-    dry = args.get("dry_run")
-    dry = True if dry is None else bool(dry)
-    import wechat_sender
-    account = (args.get("account") or "").strip() or None
-    _bind_send_account(account)
-    with wechat_sender.target(account):
-        hook = None if dry else _hook_send("file", talker, path, account=account)
-        if hook is not None:
-            ok, detail = hook["ok"], hook["detail"]
-        else:
-            ok, detail = wechat_sender.send_attachment(path, talker, dry_run=dry)
-    out = {"ok": ok, "detail": detail, "talker": talker, "name": _display_name(talker),
-           "target_account": account or _current_account(),
-           "dry_run": dry, "path": path, "via": "hook" if hook else "uia"}
-    if hook and hook.get("account"):
-        out["account"] = hook["account"]
-    _merge_hook_extras(out, hook)
-    if not ok:
-        out["error_code"] = (hook or {}).get("error_code") or _code_of(detail)
-        out["stage"] = _stage_of(out["error_code"])
-        out["suggestion"] = _get_fix_suggestion(out["error_code"])
-        if hook is None:
-            out["shot"] = wechat_sender.last_shot()
-    return out
-
-
-def tool_send_batch(args):
-    """批量发送：对多个目标**逐条独立**解析 / 校验 / 发送，互不影响（一个失败不拖累其余）。
-
-    默认 dry_run=true。每个目标都走 send_text 的完整闸门（环境 → 目标会话 → 输入落地 → 读库确认）。
-    """
-    items = args.get("messages") or []
-    dry = args.get("dry_run")
-    dry = True if dry is None else bool(dry)
-    if not isinstance(items, list) or not items:
-        return _fail("bad_args", "messages 为空（需 [{talker, text}, ...]）")
-    import wechat_sender
-    results = []
-    for it in items:
-        it = it or {}
-        # 逐条切账号：不同 item 可以来自不同微信号，会话名/联系人必须按各自账号解析
-        account = (it.get("account") or args.get("account") or "").strip() or None
-        core.set_account(account)
-        raw, text = it.get("talker"), (it.get("text") or "")
-        talker, err = _resolve_or_error(raw)
-        if err:
-            results.append(_fail("target_not_found", err, talker=raw))
-            continue
-        if not text:
-            results.append(_fail("bad_args", "text 为空", talker=talker))
-            continue
-        _bind_send_account(account)
-        with wechat_sender.target(account):
-            hook = None if dry else _hook_send("text", talker, text, account=account)
-            if hook is not None:
-                ok, detail = hook["ok"], hook["detail"]
-            else:
-                ok, detail = wechat_sender.send_text(text, talker, dry_run=dry)
-        r = {"ok": ok, "detail": detail, "talker": talker,
-             "name": _display_name(talker), "target_account": account or _current_account(),
-             "dry_run": dry, "text": text[:120],
-             "via": "hook" if hook else "uia"}
-        _merge_hook_extras(r, hook)
-        if not ok:
-            r["error_code"] = (hook or {}).get("error_code") or _code_of(detail)
-            r["stage"] = _stage_of(r["error_code"])
-            r["suggestion"] = _get_fix_suggestion(r["error_code"])
-            if hook is None:
-                r["shot"] = wechat_sender.last_shot()
-        results.append(r)
-    sent = sum(1 for r in results if r["ok"])
-    return {"ok": sent == len(results), "total": len(results), "sent": sent,
-            "dry_run": dry, "results": results}
-
-
-def tool_reply(args):
-    """引用回复：引用聊天区里含 `quote` 的那条消息，再发出 `text`。"""
-    # background 模式拦截：reply_to 必须前台，hook 做不了
-    try:
-        import send_config as _sendcfg
-        if _sendcfg.get_mode() == "background":
-            return _fail("need_foreground",
-                         "reply_to（引用回复）需要前台窗口，background 模式无法执行",
-                         "切到 foreground 模式后重试，或改用 send_text 直接发（不带引用）")
-    except Exception:
-        pass
-    talker, err = _resolve_or_error(args.get("talker"))
-    if err:
-        return _fail("target_not_found", err)
-    quote = args.get("quote") or ""
-    text = args.get("text") or ""
-    if not text:
-        return _fail("bad_args", "text 为空")
-    if not quote:
-        return _fail("bad_args", "quote 为空（要引用那条消息的文字，用于定位）")
-    dry = args.get("dry_run")
-    dry = True if dry is None else bool(dry)
-    import wechat_sender
-    account = (args.get("account") or "").strip() or None
-    _bind_send_account(account)
-    with wechat_sender.target(account):
-        ok, detail = wechat_sender.reply_text(quote, text, talker, dry_run=dry)
-    out = {"ok": ok, "detail": detail, "talker": talker, "name": _display_name(talker),
-           "target_account": account or _current_account(),
-           "dry_run": dry, "quote": quote[:60], "text": text[:120]}
-    if not ok:
-        out["error_code"] = _code_of(detail)
-        out["stage"] = _stage_of(out["error_code"])
-        out["suggestion"] = _get_fix_suggestion(out["error_code"])
-        out["shot"] = wechat_sender.last_shot()
-    return out
 
 
 def tool_search(args):
@@ -754,151 +416,6 @@ def tool_export_chat(args):
 
 def tool_unread(_args):
     return core.unread()
-
-
-def tool_digest(args):
-    """用户/好友知识与行为蒸馏（确定性、只读、本地）：返回统计 + 代表性样本。"""
-    talker = args.get("talker")
-    if talker:
-        talker, err = _resolve_or_error(talker)
-        if err:
-            return _fail("target_not_found", err)
-    return core.digest(talker, int(args.get("limit") or 0), since=int(args.get("since") or 0))
-
-
-def tool_distill_state(args):
-    """蒸馏水位（增量蒸馏用）：`action=set` 传 `ts` 写入；默认读取。"""
-    if (args.get("action") or "get") == "set":
-        return core.set_distill_state(args.get("scope") or "self", int(args.get("ts") or 0))
-    return core.distill_state(args.get("scope") or None)
-
-
-def tool_distill_clear(args):
-    """一键清除蒸馏产物（隐私约束）。"""
-    raw = args.get("scope")
-    if raw is None or not str(raw).strip():
-        return core.distill_clear(None, everything=bool(args.get("everything")))
-    scope, err = _resolve_scope(raw)
-    if err:
-        return _fail("target_not_found", err)
-    return core.distill_clear(scope, everything=bool(args.get("everything")))
-
-
-def _resolve_scope(scope):
-    """画像 scope → core 的键：空/self/me/我/本人 → **`"self"`**（用户本人）；否则解析成会话 talker。
-
-    ⚠️ 本人这一档**必须返回 "self"，不能返回 None**。`core.profile_get(None)` 的语义是
-    「列出已产出的画像文件」，所以 `wechat_profile_get(scope="self")` 会静默返回目录清单——
-    调用方（`bridge.ts` 每轮注入画像）拿不到 `exists`/`content`，就把这一整块丢掉。
-    后果不是「画像质量差」而是**「关于我（本人）」这份画像从来没进过代聊的提示词**：模型按
-    工作流去查，每次都得到"没有"，于是每轮重新蒸馏重建一遍（`self.md` 反复被覆盖、
-    水位停在 0）。2026-10-09 实测：注入 `chars=444`，正文里只有 `## 关于这个人`。
-    """
-    if not scope or str(scope).strip() in ("self", "me", "我", "本人"):
-        return "self", None
-    t = _resolve(scope)
-    if t:
-        return t, None
-    return None, f"未找到会话「{scope}」"
-
-
-def tool_profile_save(args):
-    """把提炼好的画像落本地（用户画像 / 某会话画像）。"""
-    scope, err = _resolve_scope(args.get("scope"))
-    if err:
-        return _fail("target_not_found", err)
-    content = args.get("content") or ""
-    if not content.strip():
-        return _fail("bad_args", "content 为空（画像正文）")
-    p = core.profile_save(scope, content)
-    return {"ok": True, "scope": scope or "self", "path": p}
-
-
-def tool_profile_get(args):
-    """读画像：`scope="self"`（或 me/我/本人）→ **用户本人**画像；给会话名/wxid → 该好友/群画像；
-    **完全不给 scope** → 只列出已产出的画像文件（清单，不含正文）。"""
-    raw = args.get("scope")
-    if raw is None or not str(raw).strip():
-        return core.profile_get(None)          # 列清单
-    # 显式给了 scope（含 "self"）→ 必须读回正文，不能走上面那条列清单的分支
-    scope, err = _resolve_scope(raw)
-    if err:
-        return _fail("target_not_found", err)
-    return core.profile_get(scope)
-
-
-def tool_kb_search(args):
-    """知识库检索：给 query 全文子串搜；给 talker 同时命中 global/self/该会话。"""
-    return _kb.kb_search(query=args.get("query") or "", scope=args.get("scope") or "",
-                         talker=args.get("talker") or "",
-                         include_disabled=bool(args.get("include_disabled")),
-                         limit=int(args.get("limit") or 50))
-
-
-def tool_kb_save(args):
-    return _kb.kb_save(args)
-
-
-def tool_kb_delete(args):
-    return _kb.kb_delete(args.get("id"), everything=bool(args.get("everything")))
-
-
-def _bind_ar_account(args):
-    """把工具参数里的 account 绑到自动回复存储命名空间。"""
-    acct = (args.get("account") or "").strip()
-    if acct:
-        _ar.set_account(acct)
-        try:
-            core.set_account(acct)
-        except Exception:
-            pass
-
-
-def tool_ar_rules(args):
-    _bind_ar_account(args)
-    action = args.get("action") or "get"
-    if action == "get":
-        return {"rules": _ar.rules_get(), "path": _ar.rules_path(),
-                "account": _ar.current_account() or _current_account()}
-    if action == "set":
-        patch = {k: v for k, v in args.items() if k not in ("action", "account")}
-        # 只写规则：真正按规则回复的是调用方 AI（MCP 客户端）或用户在控制台手动触发，
-        # 本进程不起任何自动回路。
-        return _ar.rules_set(patch)
-    if action == "check":
-        return _ar.check(args.get("talker") or "", is_group=args.get("is_group"),
-                         at_me=bool(args.get("at_me")), text=args.get("text") or "")
-    return _fail("bad_args", "action 只能是 get / set / check")
-
-
-def tool_ar_drafts(args):
-    _bind_ar_account(args)
-    action = args.get("action") or "list"
-    if action == "add":
-        return _ar.draft_add(args.get("talker") or "", args.get("draft") or "",
-                             source_text=args.get("source_text") or "",
-                             account=args.get("account") or "",
-                             source_ts=int(args.get("source_ts") or 0),
-                             model=args.get("model") or "",
-                             status=args.get("status") or "pending",
-                             error=args.get("error") or "",
-                             kind=args.get("kind") or "reply",
-                             note=args.get("note") or "")
-    if action == "list":
-        return _ar.draft_list(args.get("status") or "", int(args.get("limit") or 100))
-    if action == "get":
-        return _ar.draft_get(args.get("id") or "")
-    if action == "review":
-        return _ar.draft_review(args.get("id") or "", args.get("status") or "",
-                                text=args.get("text"), error=args.get("error") or "")
-    if action == "clear":
-        return _ar.draft_clear(bool(args.get("confirm")))
-    return _fail("bad_args", "action 只能是 add / list / get / review / clear")
-
-
-def tool_ar_stats(args):
-    _bind_ar_account(args)
-    return _ar.stats(int(args.get("days") or 7))
 
 
 def tool_status(args):
@@ -996,187 +513,6 @@ def tool_accounts(_args):
     }
 
 
-def tool_repair_env(_args):
-    """确定性环境修复：还原微信窗口 + 规范化到预设尺寸 + 重探数据目录。
-
-    只做可逆/无副作用操作（ShowWindow/MoveWindow/重探目录），不点微信内部任何东西。
-    返回修复前后对比（`before`/`after`/`db`/`actions`），供初始化自检与设置卡片展示。
-    """
-    import wechat_sender
-    return wechat_sender.repair_env()
-
-
-
-# 服务级引导：客户端把这段注入给 Agent，帮助它正确使用这些工具。
-# 按档位拼接：通用段 + 媒体段（分档）+ 盯梢段 + 蒸馏段（仅 pro）——见文件末尾的 INSTRUCTIONS。
-_CORE = """\
-本服务让 Agent 以【用户本人】身份读微信、并按需发消息（零注入：窗口消息投递 + UI Automation 读数；不改微信数据）。
-
-工具选择：
-- 只读（不需要微信窗口）：list_sessions 列会话 / read_history 读历史 / poll_new 读增量新消息 / search_messages 检索 / list_unread 未读。
-- 导出记录（只读微信、写本地文件）：先 `preview_export` 看条数与体积，确认后再 `export_chat(out_dir=绝对路径)`；
-  给 `keyword` 可只导命中，`talker` 一起省掉 = 全库按关键词导。
-- 发送：send_text 发**文本**、send_file 发**图片/文件/视频/音频**、send_batch **群发给多个目标**（逐目标独立校验）—— 这三个**不要求用户先把微信切前台**（工具自己摆窗口），但**发送那几秒会抢前台**再还回去（实测 1–4 秒）；不移动光标、不动剪贴板、不搬窗口。reply_to **带引用的回复**是唯一需要窗口**已经**可见且在前台的。
-- 发送前可先调 check_env 确认环境（微信是否运行、窗口是否可见/最小化）；只有 reply_to 需要它在**前台**。
-- **多账号/多开**：先调 `list_accounts` 看本机有哪些账号、哪些在跑（含 pid/hwnd）。
-  读工具都可以带 `account=<wxid>`；`poll_new` 返回的**每条消息带 `account`**。
-  **回复时必须把同一个 `account` 传给 send_text / send_file / reply_to**，否则可能从另一个微信号发出去。
-  省略 `account` 时使用当前选中的账号（自动挑最新活跃的）。
-
-附件说明（send_file）：
-- path 传本地绝对路径；**不按扩展名分流**，一律走微信「发送文件」入口（图片/视频也照此投递，
-  最终渲染成图片气泡还是文件卡片由微信自己决定）。
-- 微信「语音消息」是按住录音、**无法自动化**——语音只能把音频文件当附件发。
-- 用户说「发给我」但没给路径时，先问清文件路径，不要猜。
-
-发送纪律（重要）：
-1. 默认 dry_run=true —— 只校验、不发送。**只有用户明确要求真发时才传 dry_run=false**。
-2. 内容以用户本人身份发出、且**不可撤回**。含义模糊或有风险的内容，先草拟给用户确认。
-3. send_text / send_file / send_batch **不要求用户先把微信切到前台**：工具自己会把窗口摆好再投递，
-   不移动光标、不动剪贴板、不搬窗口。**但它会抢前台**：微信（Qt）在窗口不活跃时会丢弃投递的字符，
-   所以发送那几秒会把微信顶到前台（实测 1–4 秒，窗口最小化/要切会话时更久），发完自动把前台还回去。
-   **工具自带「用户空闲才发」的闸**：键鼠空闲不足 2 秒就排队等（最多 120 秒），等不到返回
-   `user_busy`（一个字都没发）。所以你不必自己轮询用户忙不忙，收到 `user_busy` 隔一阵再发即可。
-   只有 reply_to 需要窗口可见且在前台：
-   窗口**最小化**时会自己 SW_SHOWNOACTIVATE 还原一次（可逆，不用管也不用去点）；若仍 ok=false
-   （微信没运行 / 主窗口不可见 / 锁屏），别自己去点、也别叫用户去点，解锁后发送门自己恢复、
-   代聊那条积压由盯梢回路自动补发。
-4. talker 用 list_sessions 返回的 name（如「文件传输助手」「小王」「小王、小李」）或 wxid/群号最稳。
-5. 一次发一条；失败会在 detail 里说明卡在哪一道校验，可据此调整或提示用户。
-
-耗时预期（**别提前判失败**）：
-- 单次 send_text / send_file 正常 **7–15 秒**；目标会话**不在当前打开的那个**时要先切会话，最长 **36 秒**；
-  界面卡死被自动探到还会多花 5–10 秒恢复。调用方预设超时已给到 **5 分钟**，等它把话说完。
-- **超时 ≠ 失败**：真发生超时时消息很可能已经发出去了（服务端会自报 ok、库里能查到）。
-  这时**不要重发**，改用 read_history 确认到底发出去没有。
-
-失败与重试（**先看 error_code，别一律重试**）：
-- 返回里的 `ok` / `error_code` / `stage` / `suggestion` / `attempts` 就是给你决策用的：
-  `stage` 说明卡在「环境 / 目标 / 输入 / 发送 / 附件」哪一道，`suggestion` 是该码对应的处置建议，
-  `attempts > 1` 表示**工具内部已经重试过**（最多 2 轮），你不要再叠一层重试。
-- **工具已自动重试、别自己重发**：临时性的 UI 故障（`input_not_landed` / `busy` /
-  `attachment_not_landed` / `clipboard_failed`）工具内部已经重试两轮了。
-- **绝不重试**（重发就是给对方发第二遍）：
-  - `send_not_confirmed` —— 回车已按、库里没看到。可能真发出去了。先 read_history 看，或问用户。
-  - `target_unconfirmed` —— 没确认成目标会话（fail-closed：**一个字都没输入**，不会发错）。
-    已自动排队，盯梢回路会自己补发；**不用改内容、不用转人工、更不要换个写法再发一遍**。
-  - `target_not_found` / `bad_args` —— 参数或名字不对，重试一百次也一样。
-- **换做法，而不是重试**：`target_not_found` → 先 list_sessions 拿到确切名字/talker 再发；
-  `env_not_ready` → 微信没运行或窗口收进托盘，已自动排队等发送门恢复；
-  `attachment_missing` → 路径不对，问用户要正确路径。
-- 同一内容**最多只发两次**（第二次是因为工具报的临时故障，不是让你手动补发）。
-
-读取建议：先用 list_sessions 找目标会话名，再用 read_history 拉上下文，然后据此起草回复。
-起草回复时**默认读 10 条**（`read_history(limit=10)`）——够看清一轮来回，又不至于把上下文撑爆；
-要更早的用返回的 `cursor` 配 `before_ts` 翻页（翻页不会丢同秒消息，见 `core._pad_page`）。
-"""
-
-_MEDIA = """\
-非文本消息怎么看：
-- 历史里除了文本，还会有这些**摘要**：`[图片 17KB]`、`[语音 3.2 秒]`、`[视频 38 秒]`、
-  `[表情]`、`[位置] 示例市示例区…`、`[链接] 标题 (url)`、`[名片] 昵称`、`[通话] 通话时长 02:41`、
-  以及系统消息（「X 撤回了一条消息」）。**位置/链接/撤回这些本身就有信息**，直接拿来用。
-- **语音**：消息里的 `voice_path` 是本地 SILK 文件。用 `transcribe_voice(talker, local_id, ts)` 取转写
-  文字（`ts` 用消息自带的那个——`local_id` 跨时间分片会撞号，带上才能精确锁定），**别去猜语音内容**。监控回路在**叫醒你之前**也可能已经转写过一遍,文字会以
-  「（上面这条是语音，本地转写的文字是：…）」的形式**直接摆在【本次触发】里**——有就用，那才是对方说的话。
-- **图片**：消息里的 `image_path` 指向的是**已解密的明文位图**（微信原图是加密 `.dat`，解密这步
-  服务端早已完成，你拿到的不是密文）。同机直接读那个文件即可；**跨机 / 客户端读不到本地文件时**，
-  调 `read_image(talker, local_id, ts)` 让它以 **image 块**内联返回（`ts` 用消息自带的那个：
-  `local_id` 跨时间分片会撞号，带上才能精确锁定）。
-  ⚠️ `image_path` 指向的**可能只是缩略图**（原图没落盘时会静默退到中图/缩略图，小到 83×180、字看不清）——
-  分不清「图模糊是模型的锅还是只拿到缩略图」时，看 `read_image` 返回的 `variant`(hd/thumb) 与 `bytes`。
-- 用户主动贴了文字描述、或把图另存到本地给了路径，才能谈图片内容；**读不到就别编画面内容**。
-- **视频**：消息里的 `video_path` 是**已下载到本机**的那份明文 mp4（不需要 key、不需要模型，拿到就能播）。
-  **绝大多数视频从没在微信里点开过 ⇒ 没下载 ⇒ 没有路径**（本机实测 48 条视频消息、只有 8 条能定位），
-  在微信里点开一次之后**再搜就有了**。所以：
-  - 用户说「找那段视频」→ `search_messages("视频")` 或 `read_history`，命中的 `video_path` 就是能不能给的答案；
-  - **没有路径 ≠ 视频不存在**：消息在、时长在、就是本地没那份字节——如实说「本机没下载过，
-    在微信里点开一次我就能拿到」，**别编文件名、也别拿别的视频顶上**。
-"""
-
-_WATCH = """\
-实时盯消息（监控回路）：
-- 增量用 poll_new(since_ts)：每条消息带 `from_me`/`sender`，**自己发的也会返回**——用户可能自己在手机上
-  回过了，你要据此判断「还要不要开口」；返回的 `next_since_ts` 就是下一轮的 `since_ts`（别用墙上时钟的 now，
-  同秒消息会漏）。它只解密新增的 WAL 帧、只扫有变化的会话表，**很便宜**，几秒一次也没负担。
-- 回路姿势：定时（cron/循环）→ poll_new → 没有 `from_me=false` 的新消息就静默结束（别发 NO_REPLY 给用户看），
-  有才起草回复；send_text / send_file 可直接用（工具会自己把窗口摆好，**发送那几秒会抢前台**再还回去，
-  并且自带空闲闸——用户正在打字时它会等，等不到返回 `user_busy`，隔一阵再发）；
-  只有 reply_to 才需先 check_env 确认窗口在前台，不在就把 hint 转给用户，不要自己去点。
-- 「有哪些没回」用 list_unread；「这个会话刚才聊到哪」用 read_history。
-"""
-
-_DISTILL = """\
-蒸馏（用户/好友知识与行为）：要提炼「我的表达习惯 / 与谁联系最多 / 活跃时段 / 某会话里对方是谁」时，用 wechat_digest——
-它做**本地确定性统计 + 代表性样本**（覆盖微信全部时间分片，**不外传**），你再据此写成画像；
-用 wechat_profile_save 存成画像（scope 留空=用户本人），wechat_profile_get 读回。画像存本地白盒 Markdown，可编辑可删。
-**增量**：蒸馏完用 wechat_distill_state(action=set) 记水位，下次 wechat_digest(since=水位)
-就只看那段之后的新样本（**统计仍是全量**，见下）。
-**回答与微信/某联系人相关的问题前，先 wechat_profile_get 看有没有现成画像**（有就用，别重复蒸馏）。
-**风格那一栏要按实测数字 + 真实对子写，别目测**：`wechat_digest` 返回的 `self.style` 里有
-`punct_rate_by_len`（**按消息长度分层的标点使用率**）——**短句不用标点、长句才用**是常态，
-只看总比例或只看几条样本都会得出「几乎不加标点」那种错结论（实测踩过：本机 1-5 字 7%、
-13 字以上 71–88%，写成「几乎不加标点」后代聊照着模仿，用户一眼看出不对）。
-`delim_long` 是**断句方式**：长句里有人**用空格代顿号**（本机实测 9%），那部分不算中文标点，
-别把它归进「无标点」。
-`emoji_rate` 同理——**没量过就不要断言「爱用/不用表情」**。
-**写口吻优先用 `exchange_pairs`**：那是**真实对子**（对方说了什么 → 我回了什么），
-和代聊每轮面对的题面**是同一道题**；它自带长度匹配、标点习惯、该不该发表情，比任何描述句都直接。
-（已按「我回话的长度」分层，两侧都过滤过粘贴内容。）`self.style_samples` 是补充。
-
-**增量蒸馏不会丢历史**：`since` 只收窄 `samples_*`（「这次有什么新的」），
-**统计（`self` / `contacts` / `top_words` / `style`）永远是全量的**（`stats_scope: "all"`）。
-所以增量跑完照样可以整体覆盖画像，不必手工合并。
-
-**隐私**：画像全在本地、不外传；用户要删时用 wechat_distill_clear（删单个给 scope，清空全部须 everything=true）。
-"""
-
-_HOOK = """\
-发送模式（背景 / 前台）：
-- **foreground**（默认）：send_text / send_file / send_batch 走零注入窗口投递——不移鼠标、不碰剪贴板，
-  但**发送那几秒会抢前台**再还回去（微信窗口不活跃时会丢弃投递的字符）；用户键鼠没停下来时会排队等空闲
-  （最多 120 秒，等不到返回 `user_busy`）。reply_to（引用回复）与打标签仍需前台窗口可见。
-- **background**：优先走 hook（本机 HTTP 发送端点）。统一版**自带**一个端点（`hook_server.py`）：
-  接口与第三方注入 hook 相同，底下仍走微信自己的发送链路，所以**消息会落进客户端聊天记录**；
-  没配外部 hook 时可自动拉起（`<本程序> --hook-server --all`），每个运行中的账号一个端口。
-  hook 完全不可用时，send_text / send_file 自动回退窗口投递；**reply_to 与 tag_start 直接拒绝**
-  并提示切回 foreground。
-- **多账号自动匹配**（background 模式）：按 talker 去各实例的联系人表里找，命中唯一的那个才发；
-  找不到或有歧义会报 `target_not_found`，这时先用 list_sessions 拿到确切 wxid，再发。
-- 发送结果带 `visible_in_client`：true = 本机微信库里已有这条（客户端看得到）；
-  第三方注入式 hook 通常为 false（对方收得到、本地没有）。
-- 当前模式在 `check_env` 返回的 `send_mode` 字段；background 模式下还会多一个 `hook` 字段说明端点状态。
-  发送结果的 `via` 字段注明 `hook` 还是 `uia`（uia = 窗口投递）。
-"""
-
-_TAGS = """
-标签写入（会改微信，**异步**）：
-- `tag_plan`：**只读**。Excel 或 `assignments` 二选一，返回每个标签的 `to_add` /
-  `already` / `not_taggable` / `not_found` / `ambiguous`。**先跑它**再决定。
-- `tag_start`：必须 `confirm=true` 才真正写；默认 `limit=20`，**`limit=0` 才是全部**
-  （749 个好友约 30–60 分钟）。立刻返回 `job_id`，不要在一次调用里等。
-- `tag_status` 轮询进度；`tag_cancel` 在下一个联系人前停，未点「完成」的那批不会提交。
-- **只有通讯录好友能被微信「添加成员」搜到**；陌生人（群成员/未加好友）会进
-  `not_taggable`，先加好友再打标签。同名且无微信号的会进 `ambiguous`，**不要猜**。
-- Excel 列名自动识别：`分组/组别/group/标签/tag` + `username/wxid/微信号/显示名/备注/昵称`。
-- 任务在**后台子进程**里跑，客户端断开也会继续；重连后用 `tag_status` 看结果。
-"""
-
-_KB_AR = """
-
-知识库与自动回复控制面：
-- 起草回复/回答业务问题前先 `kb_search(query=..., talker=...)`。知识库是用户确认过的
-  话术、业务事实、联系人偏好与禁忌；**不是原始聊天记录**。
-- 自动回复前**必须**先 `autoreply_rules(action="check", talker=..., at_me=...)`：
-  - `allowed=false` → 这一轮不要起草（规则禁用/黑名单/群未 @ 我等）；
-  - `send_allowed=false` → 只能 `autoreply_drafts(action="add", status="pending")` 入队，
-    **不要调用 send_text**，等用户在控制台审查；
-  - 只有 `mode=auto` 且 `send_allowed=true` 才允许发送；发完用
-    `autoreply_drafts(action="add", status="sent")` 记账，统计和频率上限才看得见。
-- 用户要改规则：`autoreply_rules(action="set", ...)`；查效果：`autoreply_stats`。
-- 规则、草稿、审计全在本地 `~/.lumii/wechat-autoreply/`，不发出去。
-"""
-
 # 只读版：DSH 宿主不读 INSTRUCTIONS（只读 tools/version），这里覆盖成简洁的只读说明，
 # 不再拼接上面那套「发送/标签/蒸馏/知识库/自动回复/背景发送」的旧指令（旧段落保留为死代码）。
 INSTRUCTIONS = """
@@ -1189,67 +525,6 @@ INSTRUCTIONS = """
 - check_env 自检；locate_db 定位数据目录。多开时读写都传 account=<wxid>。
 全部只读、本地处理、不改微信、不外传。
 """
-
-def _tag_unwrap(d):
-    """把 wechat_tags 的 `{ok:false,error_code,detail}` 翻成主服务的统一失败信封。"""
-    if d.get("ok"):
-        return d
-    extra = {k: v for k, v in d.items() if k not in ("ok", "error_code", "detail")}
-    return _fail(d.get("error_code") or "internal_error", d.get("detail") or "", **extra)
-
-
-def tool_tag_create(args):
-    import wechat_tags
-    return _tag_unwrap(wechat_tags.mcp_tag_create(
-        account=args.get("account"), name=args.get("name")))
-
-
-def tool_tag_rename(args):
-    import wechat_tags
-    return _tag_unwrap(wechat_tags.mcp_tag_rename(
-        account=args.get("account"), old=args.get("old"), new=args.get("new")))
-
-
-def tool_tag_delete(args):
-    import wechat_tags
-    return _tag_unwrap(wechat_tags.mcp_tag_delete(
-        account=args.get("account"), name=args.get("name")))
-
-
-def tool_tag_plan(args):
-    import wechat_tags
-    return _tag_unwrap(wechat_tags.mcp_plan(
-        account=args.get("account"), excel=args.get("excel"),
-        sheet=args.get("sheet"), assignments=args.get("assignments")))
-
-
-def tool_tag_start(args):
-    # background 模式拦截：打标签必须前台，hook 做不了
-    try:
-        import send_config as _sendcfg
-        if _sendcfg.get_mode() == "background":
-            return _fail("need_foreground",
-                         "打标签（tag_start）需要前台窗口，background 模式无法执行",
-                         "切到 foreground 模式后重试")
-    except Exception:
-        pass
-    import wechat_tags
-    return _tag_unwrap(wechat_tags.mcp_start(
-        account=args.get("account"), excel=args.get("excel"),
-        sheet=args.get("sheet"), assignments=args.get("assignments"),
-        limit=args.get("limit", 20), confirm=bool(args.get("confirm")),
-        state=args.get("state"), fresh=bool(args.get("fresh"))))
-
-
-def tool_tag_status(args):
-    import wechat_tags
-    return _tag_unwrap(wechat_tags.mcp_status(args.get("job_id")))
-
-
-def tool_tag_cancel(args):
-    import wechat_tags
-    return _tag_unwrap(wechat_tags.mcp_cancel(args.get("job_id")))
-
 
 TOOLS = [
     {"name": "list_sessions",
@@ -1725,34 +1000,25 @@ TOOLS.append({
     "inputSchema": {"type": "object", "properties": {}, "required": []},
 })
 
-DISPATCH = {"list_sessions": tool_sessions, "read_history": tool_history,
-            "list_contacts": tool_contacts,
-            "list_accounts": tool_accounts,
-            "read_image": tool_image, "transcribe_voice": tool_transcribe,
-            "poll_new": tool_poll, "check_env": tool_status, "locate_db": tool_locate_db,
-            "repair_env": tool_repair_env,
-            "send_text": tool_send, "send_file": tool_send_file,
-            "send_batch": tool_send_batch, "reply_to": tool_reply,
-            "search_messages": tool_search, "list_unread": tool_unread,
-            "preview_export": tool_preview_export, "export_chat": tool_export_chat,
-            "wechat_digest": tool_digest,
-            "wechat_distill_state": tool_distill_state,
-            "wechat_distill_clear": tool_distill_clear,
-            "wechat_profile_save": tool_profile_save, "wechat_profile_get": tool_profile_get,
-            "kb_search": tool_kb_search, "kb_save": tool_kb_save, "kb_delete": tool_kb_delete,
-            "autoreply_rules": tool_ar_rules, "autoreply_drafts": tool_ar_drafts,
-            "autoreply_stats": tool_ar_stats,
-            "tag_plan": tool_tag_plan, "tag_start": tool_tag_start,
-            "tag_status": tool_tag_status, "tag_cancel": tool_tag_cancel,
-            "tag_create": tool_tag_create, "tag_rename": tool_tag_rename,
-            "tag_delete": tool_tag_delete}
+DISPATCH = {
+    "list_sessions": tool_sessions,
+    "read_history": tool_history,
+    "list_accounts": tool_accounts,
+    "read_image": tool_image,
+    "transcribe_voice": tool_transcribe,
+    "poll_new": tool_poll,
+    "check_env": tool_status,
+    "locate_db": tool_locate_db,
+    "search_messages": tool_search,
+    "list_unread": tool_unread,
+    "preview_export": tool_preview_export,
+    "export_chat": tool_export_chat,
+}
 
-# 只读版只暴露读/导出/语音/诊断这 12 个工具；发送、标签、知识库、自动回复、画像蒸馏的
-# DISPATCH 与 TOOLS 项不再暴露（其实现函数仍留在文件里，只是不可达）。
+# 只读版：TOOLS 里仍保留上游全部工具的 schema（历史），这里只收窄到 12 个只读工具。
 _READ_ONLY_KEEP = {"list_sessions", "read_history", "read_image", "transcribe_voice",
                    "poll_new", "check_env", "locate_db", "search_messages",
                    "preview_export", "export_chat", "list_unread", "list_accounts"}
-DISPATCH = {k: v for k, v in DISPATCH.items() if k in _READ_ONLY_KEEP}
 TOOLS = [t for t in TOOLS if t["name"] in _READ_ONLY_KEEP]
 
 # 工具行为提示（MCP tool annotations）：客户端据此决定是否需要用户确认
@@ -1981,13 +1247,6 @@ def _exit_with_parent():
 
 def main():
     """stdio 主循环：逐行读取 JSON-RPC 消息，直到 stdin 关闭。"""
-    # 打包后没有可用的 Python 解释器：后台打标签 worker 由同一个 exe 以这个开关启动。
-    if "--tag-worker" in sys.argv:
-        i = sys.argv.index("--tag-worker")
-        if i + 1 >= len(sys.argv):
-            raise SystemExit(2)
-        import wechat_tags
-        raise SystemExit(wechat_tags.run_worker(sys.argv[i + 1]))
     global _PROTOCOL_OUT
     _exit_with_parent()
     force_utf8_stdio()
