@@ -67,8 +67,6 @@ EDITION_LABEL = "统一版"
 
 import wechat_core as core  # noqa: E402
 import wechat_health  # noqa: E402
-import autoreply as _ar  # noqa: E402
-import knowledge as _kb  # noqa: E402
 import exportcore as _export  # noqa: E402
 import preview as _preview  # noqa: E402
 
@@ -904,21 +902,18 @@ def tool_ar_stats(args):
 
 
 def tool_status(args):
-    import wechat_sender
-    account = (args.get("account") or "").strip() or None
-    try:
-        pid = int(args.get("pid")) if args.get("pid") else None
-    except (TypeError, ValueError):
-        pid = None
-    st = wechat_sender.check_env(account=account, pid=pid)
-    # 数据目录探测（单独一栏，来源可归因）：换机/自定义目录时，这一栏是排查的第一落点
+    """环境自检（只读）：微信进程是否在跑、数据目录能否定位、图片密钥/语音转写是否就绪。"""
+    running, pid = wechat_health.probe()
+    st = {"ok": bool(running), "running": bool(running), "pid": pid}
+    if not running:
+        st["reason"] = "微信未运行：打开并登录微信后重试"
+    # 数据目录探测（来源可归因）：换机/自定义目录时，这一栏是排查的第一落点
     try:
         root, src = core.db_root_info()
         st["db_root"], st["db_source"], st["db_ok"] = root, src, True
     except Exception as e:
         st["db_root"], st["db_source"], st["db_ok"], st["db_hint"] = None, None, False, str(e)
-    # 语音转写（仅 pro 版有此工具）：模型缺了要在这里就看得出来，别等调用时才炸
-    # 语音转写（统一档全开，不再区分版本）
+    # 语音转写：模型缺了要在这里就看得出来，别等调用时才炸
     try:
         import wechat_asr
         _ok, _why = wechat_asr.available()
@@ -935,24 +930,13 @@ def tool_status(args):
                            "再跑一次 `wechat-chat-mcp.exe --image-key`"}
     except Exception as e:
         st["image_key"] = {"cached": False, "hint": f"图片模块不可用：{type(e).__name__}: {e}"}
-    # 发送模式（foreground / background）+ hook 端点状态
-    try:
-        import send_config as _sendcfg
-        sendcfg = _sendcfg.status()
-        st["send_mode"] = sendcfg["mode"]
-        if sendcfg["mode"] == "background" and "hook" in sendcfg:
-            st["hook"] = sendcfg["hook"]
-    except Exception as e:
-        st["send_config_error"] = f"{type(e).__name__}: {e}"
     # 微信版本：这套代码只在少数版本上真机验过，未知版本要**明确报出来**而不是装作没事
     try:
         st["wechat_version"] = core.wechat_version()
     except Exception as e:
         st["wechat_version"] = {"version": "", "verified": False, "hint": f"版本探测失败：{e}"}
-    st["can_send"] = bool(st["ok"])
-    st["hint"] = ("可以发送" if st["ok"] else
-                  "发送功能不可用：" + (st.get("reason") or "") +
-                  "。最小化时发送会自己恢复一次（不用管）；其余情况请先把微信主窗口调到可见且在前台，再重试。")
+    st["hint"] = ("微信可读" if st["ok"] else
+                  "微信未运行：打开并登录微信后重试")
     return st
 
 
@@ -1193,7 +1177,18 @@ _KB_AR = """
 - 规则、草稿、审计全在本地 `~/.lumii/wechat-autoreply/`，不发出去。
 """
 
-INSTRUCTIONS = _CORE + _MEDIA + _WATCH + _TAGS + _DISTILL + _KB_AR + _HOOK
+# 只读版：DSH 宿主不读 INSTRUCTIONS（只读 tools/version），这里覆盖成简洁的只读说明，
+# 不再拼接上面那套「发送/标签/蒸馏/知识库/自动回复/背景发送」的旧指令（旧段落保留为死代码）。
+INSTRUCTIONS = """
+本服务让 Agent 以【用户本人】身份**只读**本机微信：
+- list_accounts 看账号；list_sessions 列会话；read_history 读历史；search_messages 检索；list_unread 看未读。
+- poll_new(since_ts) 增量盯新消息（返回 next_since_ts 供下一轮）。
+- 图片：read_history/poll_new 的图片消息带 local_id，用 read_image(talker, local_id, ts) 取图（variant=hd/thumb）。
+- 语音：transcribe_voice(talker, local_id, ts) 本地转写文字。
+- 导出：先 preview_export 看规模，再 export_chat(out_dir=绝对路径, format=md/json/csv/html/pdf) 落盘。
+- check_env 自检；locate_db 定位数据目录。多开时读写都传 account=<wxid>。
+全部只读、本地处理、不改微信、不外传。
+"""
 
 def _tag_unwrap(d):
     """把 wechat_tags 的 `{ok:false,error_code,detail}` 翻成主服务的统一失败信封。"""
@@ -1311,8 +1306,9 @@ TOOLS = [
          "since_ts": {"type": "integer", "description": "Unix 秒；返回 create_time 严格大于它的消息"}},
          "required": ["since_ts"]}},
     {"name": "check_env",
-     "description": ("【何时用】发**引用回复**（reply_to，唯一还需要前台的工具）前，或想诊断微信自动化环境时，自检本机微信（是否运行/窗口可见/最小化/在前台/尺寸·DPI）与数据目录（db_root/db_source）。【别用】与渠道无关。"
-                     "**send_text / send_file / send_batch 都不需要它**——它们走投递、不依赖前台。返回 ok=false 时把 hint 转告用户。"),
+     "description": ("【何时用】要诊断本机微信是否**可读**时：自检微信进程是否在跑、数据目录能否定位（db_root/db_source）、"
+                     "图片密钥是否已缓存、语音转写是否就绪、微信版本是否在验证范围内。【别用】与渠道无关。"
+                     "返回 ok=false 时把 hint 转告用户。"),
      "inputSchema": {"type": "object", "properties": {}, "required": []}},
     {"name": "locate_db",
      "description": ("【何时用】换机部署后微信数据读不到、或想确认本机微信数据目录在哪时。只读定位微信 4.x 数据目录："
@@ -1508,7 +1504,7 @@ TOOLS = [
         "inputSchema": {"type": "object", "properties": {
             "id": {"type": "string", "description": "更新已有条目时给；新建留空"},
             "scope": {"type": "string", "description": "global / self / 会话名；默认 global"},
-            "kind": {"type": "string", "enum": list(_kb.KINDS),
+            "kind": {"type": "string",
                      "description": "style=话术口吻 / fact=业务事实 / faq=常见问题 / rule=规则禁忌 / contact=联系人偏好 / other"},
             "title": {"type": "string", "description": "条目标题；留空则取正文前 24 字"},
             "content": {"type": "string", "description": "知识正文（Markdown 可）"},
@@ -1581,7 +1577,7 @@ TOOLS = [
             "draft": {"type": "string"}, "source_text": {"type": "string"},
             "source_ts": {"type": "integer"}, "account": {"type": "string"},
             "model": {"type": "string", "description": "起草者：Agent 名称或模型名"},
-            "status": {"type": "string", "enum": list(_ar.DRAFT_STATUS),
+            "status": {"type": "string",
                        "description": "add 时 pending/sent/failed；review 时 approved/rejected/sent/failed"},
             "text": {"type": "string", "description": "review 时人工修改后的正文"},
             "error": {"type": "string"}, "limit": {"type": "integer"},
@@ -1751,6 +1747,14 @@ DISPATCH = {"list_sessions": tool_sessions, "read_history": tool_history,
             "tag_create": tool_tag_create, "tag_rename": tool_tag_rename,
             "tag_delete": tool_tag_delete}
 
+# 只读版只暴露读/导出/语音/诊断这 12 个工具；发送、标签、知识库、自动回复、画像蒸馏的
+# DISPATCH 与 TOOLS 项不再暴露（其实现函数仍留在文件里，只是不可达）。
+_READ_ONLY_KEEP = {"list_sessions", "read_history", "read_image", "transcribe_voice",
+                   "poll_new", "check_env", "locate_db", "search_messages",
+                   "preview_export", "export_chat", "list_unread", "list_accounts"}
+DISPATCH = {k: v for k, v in DISPATCH.items() if k in _READ_ONLY_KEEP}
+TOOLS = [t for t in TOOLS if t["name"] in _READ_ONLY_KEEP]
+
 # 工具行为提示（MCP tool annotations）：客户端据此决定是否需要用户确认
 _READ_ONLY_TOOLS = {"list_sessions", "read_history", "read_image", "poll_new", "check_env", "locate_db",
                     "search_messages", "preview_export", "list_unread", "wechat_digest", "wechat_profile_get",
@@ -1829,8 +1833,8 @@ def _emit_progress(token, message, progress, total=None):
     _send({"jsonrpc": "2.0", "method": "notifications/progress", "params": params})
 
 
-# 有阶段可播报的工具（发送路径才有；只读工具没必要、也不该为它去 import wechat_sender）
-_PROGRESS_TOOLS = {"send_text", "send_file", "send_batch", "reply_to"}
+# 只读版没有发送工具，进度槽不再需要（也就不会去 import wechat_sender）。
+_PROGRESS_TOOLS = set()
 
 
 def handle_tools_call(mid, params):
